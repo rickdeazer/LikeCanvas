@@ -1,0 +1,6 @@
+{
+  "name": "LiveCanvas",
+  "description": "A simple light-mode real-time collaborative canvas where everyone draws, erases, undoes, and redoes together on a shared board.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
