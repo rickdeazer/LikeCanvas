@@ -1,6 +1,8 @@
 export const CANVAS_WIDTH = 1200;
 export const CANVAS_HEIGHT = 800;
 export const GRID_SPACING = 40;
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 3;
 export const MAX_HISTORY = 500;
 export const MAX_NAME_LENGTH = 24;
 export const MAX_POINTS_PER_BATCH = 64;
@@ -287,6 +289,42 @@ export function formatDrawingBanner(activeEntries, selfClientId) {
     isSelf: false,
     count: targetList.length,
   };
+}
+
+/**
+ * Clamp a zoom scale strictly between MIN_ZOOM and MAX_ZOOM, rounded to 2 decimal places.
+ */
+export function clampZoom(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return MIN_ZOOM;
+  return Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value)) * 100) / 100;
+}
+
+/**
+ * Convert a zoom factor (1..3) to a slider percentage integer (100..300).
+ */
+export function zoomToPercent(zoom) {
+  return Math.round(clampZoom(zoom) * 100);
+}
+
+/**
+ * Convert a slider percentage integer (100..300) to a clamped zoom factor (1..3).
+ */
+export function percentToZoom(percent) {
+  if (typeof percent !== 'number' || !Number.isFinite(percent)) return MIN_ZOOM;
+  return clampZoom(percent / 100);
+}
+
+/**
+ * Format a clean deterministic filename for exported canvas screenshots.
+ */
+export function formatScreenshotFilename(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const y = date.getFullYear();
+  const m = pad(date.getMonth() + 1);
+  const d = pad(date.getDate());
+  const h = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  return `likecanvas-${y}-${m}-${d}-${h}${min}.png`;
 }
 
 /**

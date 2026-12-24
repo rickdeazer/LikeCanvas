@@ -280,6 +280,46 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     };
   }
 
+  function exportPng() {
+    if (committedDirty) {
+      rebuildCommittedInk();
+    }
+    const out = document.createElement('canvas');
+    out.width = CANVAS_WIDTH;
+    out.height = CANVAS_HEIGHT;
+    const outCtx = out.getContext('2d');
+    if (!outCtx) return null;
+
+    outCtx.drawImage(gridLayer, 0, 0);
+
+    // Include committed ink plus any live strokes, excluding remote cursor name badges
+    let hasActiveEraser = false;
+    for (const stroke of currentActive.values()) {
+      if (stroke.tool === 'eraser') {
+        hasActiveEraser = true;
+        break;
+      }
+    }
+
+    if (currentActive.size === 0) {
+      outCtx.drawImage(committedInk, 0, 0);
+    } else if (!hasActiveEraser) {
+      outCtx.drawImage(committedInk, 0, 0);
+      for (const stroke of currentActive.values()) {
+        renderStrokePath(outCtx, stroke);
+      }
+    } else {
+      liveCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      liveCtx.drawImage(committedInk, 0, 0);
+      for (const stroke of currentActive.values()) {
+        renderStrokePath(liveCtx, stroke);
+      }
+      outCtx.drawImage(liveInk, 0, 0);
+    }
+
+    return out.toDataURL('image/png');
+  }
+
   function destroy() {
     if (rafId) {
       cancelAnimationFrame(rafId);
@@ -296,6 +336,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     appendCommittedStroke,
     invalidateCommitted,
     clientToLogical,
+    exportPng,
     destroy,
   };
 }

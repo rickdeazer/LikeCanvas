@@ -14,7 +14,7 @@ export function createJoinModal(parent, onJoin) {
   overlay.innerHTML = `
     <div class="w-full max-w-[380px] bg-white border border-slate-200 rounded-2xl shadow-xl shadow-slate-900/10 p-6 sm:p-7">
       <h1 id="join-title" class="text-2xl font-bold tracking-tight text-slate-900">
-        LiveCanvas
+        LikeCanvas
       </h1>
       <p class="mt-1.5 text-sm text-slate-600">
         Enter your name to join the shared board and draw together live.
@@ -46,6 +46,9 @@ export function createJoinModal(parent, onJoin) {
           Join board
         </button>
       </form>
+      <p class="mt-5 text-center text-[11px] font-medium text-slate-400 tracking-wide">
+        Product of Relay Programming Company
+      </p>
     </div>
   `;
 

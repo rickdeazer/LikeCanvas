@@ -14,6 +14,10 @@ import {
   redoAction,
   formatDrawingBanner,
   cancelActiveStrokesByAuthor,
+  clampZoom,
+  zoomToPercent,
+  percentToZoom,
+  formatScreenshotFilename,
 } from './boardLogic.js';
 
 test('normalizeName trims whitespace and rejects empty strings', () => {
@@ -140,4 +144,18 @@ test('cancelActiveStrokesByAuthor commits dangling stroke on disconnect', () => 
   assert.equal(committed.length, 1);
   assert.equal(board.activeStrokes.size, 0);
   assert.equal(board.history.length, 1);
+});
+
+test('zoom helpers clamp cleanly and map between slider percent and scale factor', () => {
+  assert.equal(clampZoom(0.2), 1);
+  assert.equal(clampZoom(4.5), 3);
+  assert.equal(clampZoom(1.746), 1.75);
+  assert.equal(clampZoom(NaN), 1);
+  assert.equal(zoomToPercent(2.25), 225);
+  assert.equal(percentToZoom(150), 1.5);
+  assert.equal(percentToZoom(500), 3);
+  assert.equal(
+    formatScreenshotFilename(new Date(2026, 11, 24, 9, 5)),
+    'likecanvas-2026-12-24-0905.png'
+  );
 });

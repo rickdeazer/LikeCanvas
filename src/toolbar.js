@@ -28,7 +28,7 @@ export function createToolbar(container, callbacks) {
     <header class="relative z-30 shrink-0 w-full bg-white/95 backdrop-blur-md border-b border-slate-200">
       <div class="w-full max-w-[1260px] mx-auto px-2.5 sm:px-5 h-[60px] flex items-center justify-between gap-2">
         <div class="hidden md:flex items-center shrink-0">
-          <span class="text-[15px] font-bold tracking-tight text-slate-900 whitespace-nowrap">LiveCanvas</span>
+          <span class="text-[15px] font-bold tracking-tight text-slate-900 whitespace-nowrap">LikeCanvas</span>
         </div>
 
         <nav aria-label="Drawing tools" class="flex items-center justify-center flex-1 md:flex-none gap-1.5 sm:gap-2">

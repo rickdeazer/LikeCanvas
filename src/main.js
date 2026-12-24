@@ -2,6 +2,8 @@ import './index.css';
 import {
   CANVAS_WIDTH,
   CANVAS_HEIGHT,
+  MIN_ZOOM,
+  MAX_ZOOM,
   PEN_PRESETS,
   ERASER_SIZE,
   createBoardState,
@@ -11,6 +13,10 @@ import {
   undoAction,
   redoAction,
   formatDrawingBanner,
+  clampZoom,
+  zoomToPercent,
+  percentToZoom,
+  formatScreenshotFilename,
 } from '../shared/boardLogic.js';
 import { createCanvasRenderer } from './canvasRenderer.js';
 import { createToolbar } from './toolbar.js';
@@ -21,7 +27,7 @@ const appRoot = document.getElementById('app');
 appRoot.innerHTML = `
   <div id="toolbar-slot" class="w-full shrink-0"></div>
 
-  <main class="relative flex-1 min-h-0 w-full flex items-center justify-center p-2.5 sm:p-5 overflow-hidden bg-[#F3F4F6]">
+  <main class="relative flex-1 min-h-0 w-full flex flex-col overflow-hidden bg-[#F3F4F6]">
     <!-- Top floating popup showing who is currently drawing -->
     <div
       id="drawing-popup"
@@ -43,35 +49,110 @@ appRoot.innerHTML = `
       Reconnecting to board…
     </div>
 
-    <!-- Shared fixed-proportion canvas container (3:2 ratio, identical coordinate space for everyone) -->
+    <!-- Scrollable viewport so zoomed-in canvas can pan smoothly to any detail -->
     <div
-      id="canvas-frame"
-      class="relative max-w-full max-h-full aspect-[3/2] w-full bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.06),0_10px_30px_rgba(15,23,42,0.04)] overflow-hidden"
-      style="max-width: min(100%, calc((100dvh - 100px) * 1.5), 1200px);"
+      id="canvas-viewport"
+      class="flex-1 min-h-0 w-full overflow-auto flex"
     >
-      <canvas
-        id="board-canvas"
-        data-testid="board-canvas"
-        class="canvas-surface block w-full h-full cursor-crosshair"
-        aria-label="Collaborative drawing canvas"
-      ></canvas>
+      <div class="m-auto shrink-0 p-2.5 sm:p-5">
+        <!-- Shared fixed-proportion canvas container (3:2 ratio, identical coordinate space for everyone) -->
+        <div
+          id="canvas-frame"
+          class="relative bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.06),0_10px_30px_rgba(15,23,42,0.04)] overflow-hidden"
+        >
+          <canvas
+            id="board-canvas"
+            data-testid="board-canvas"
+            class="canvas-surface block w-full h-full cursor-crosshair"
+            aria-label="Collaborative drawing canvas"
+          ></canvas>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="relative z-20 shrink-0 w-full bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 pt-1.5 pb-1.5">
+    <div class="w-full max-w-[1260px] mx-auto flex items-center justify-center gap-2.5 relative">
+      <!-- Disappearing Zoom control: button says "Zoom", hovering or tapping reveals the slide lane -->
+      <div id="zoom-control" class="relative flex items-center">
+        <div
+          id="zoom-lane"
+          data-open="false"
+          aria-hidden="true"
+          class="zoom-lane absolute bottom-[calc(100%+10px)] left-0 sm:left-1/2 sm:-translate-x-1/2 flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-white border border-slate-200 shadow-lg shadow-slate-900/10 opacity-0 pointer-events-none translate-y-1 z-40"
+        >
+          <input
+            id="zoom-slider"
+            type="range"
+            min="100"
+            max="300"
+            step="5"
+            value="100"
+            aria-label="Zoom level"
+            class="zoom-slider w-40 sm:w-48 h-6"
+          />
+          <span
+            id="zoom-readout"
+            class="text-xs font-semibold text-slate-700 tabular-nums w-10 text-right shrink-0"
+          >100%</span>
+        </div>
+
+        <button
+          type="button"
+          id="btn-zoom"
+          aria-label="Zoom"
+          aria-expanded="false"
+          aria-controls="zoom-lane"
+          title="Hover or tap and slide to zoom"
+          class="min-h-[38px] px-4 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 border border-slate-200 text-sm font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer touch-none select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+        >
+          Zoom
+        </button>
+      </div>
+
+      <!-- Screenshot download button -->
+      <button
+        type="button"
+        id="btn-screenshot"
+        aria-label="Take screenshot"
+        class="min-h-[38px] px-3.5 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 border border-slate-200 flex items-center justify-center gap-1.5 text-sm font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+          <circle cx="12" cy="13" r="3" />
+        </svg>
+        <span id="btn-screenshot-label">Screenshot</span>
+      </button>
+
+      <!-- Subtle mobile-only online presence caption -->
+      <span
+        id="mobile-online-count"
+        class="md:hidden absolute right-1 text-[11px] font-medium text-slate-500 tabular-nums whitespace-nowrap pointer-events-none"
+      ></span>
     </div>
 
-    <!-- Subtle mobile-only online presence caption below the canvas -->
-    <p
-      id="mobile-online-count"
-      class="md:hidden pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 text-xs font-medium text-slate-500 tabular-nums whitespace-nowrap"
-    ></p>
-  </main>
+    <p class="mt-1 text-center text-[11px] font-medium text-slate-500 tracking-wide leading-tight">
+      Product of Relay Programming Company
+    </p>
+  </footer>
 `;
 
 const toolbarSlot = document.getElementById('toolbar-slot');
+const canvasViewport = document.getElementById('canvas-viewport');
+const canvasFrame = document.getElementById('canvas-frame');
 const canvasEl = document.getElementById('board-canvas');
 const drawingPopup = document.getElementById('drawing-popup');
 const drawingPopupDot = document.getElementById('drawing-popup-dot');
 const drawingPopupText = document.getElementById('drawing-popup-text');
 const reconnectBanner = document.getElementById('reconnect-banner');
 const mobileOnlineCount = document.getElementById('mobile-online-count');
+const zoomControl = document.getElementById('zoom-control');
+const zoomLane = document.getElementById('zoom-lane');
+const zoomSlider = document.getElementById('zoom-slider');
+const zoomReadout = document.getElementById('zoom-readout');
+const btnZoom = document.getElementById('btn-zoom');
+const btnScreenshot = document.getElementById('btn-screenshot');
+const btnScreenshotLabel = document.getElementById('btn-screenshot-label');
 
 // Local client state
 const boardState = createBoardState();
@@ -157,6 +238,7 @@ function updateBodyState() {
   document.body.dataset.activeStrokes = String(boardState.activeStrokes.size);
   document.body.dataset.canUndo = String(canUndo);
   document.body.dataset.canRedo = String(canRedo);
+  document.body.dataset.zoom = String(zoomToPercent(currentZoom));
 }
 
 let popupClearTimer = 0;
@@ -527,7 +609,257 @@ window.addEventListener('beforeunload', () => {
   if (ws) ws.close();
 });
 
+// Zoom state & layout management (preserves identical 3:2 proportion for everyone)
+let currentZoom = MIN_ZOOM;
+let baseCanvasW = 360;
+let baseCanvasH = 240;
+let zoomLaneOpen = false;
+let isScrubbingZoom = false;
+let zoomDragPointerId = null;
+let zoomDragStartX = 0;
+let zoomDragStartValue = 1;
+let zoomDragMoved = false;
+let zoomHideTimer = 0;
+let screenshotResetTimer = 0;
+
+function measureBaseCanvasSize() {
+  const pad = window.innerWidth >= 640 ? 40 : 20;
+  const availW = Math.max(200, canvasViewport.clientWidth - pad);
+  const availH = Math.max(150, canvasViewport.clientHeight - pad);
+  const aspect = CANVAS_WIDTH / CANVAS_HEIGHT;
+  let w = Math.min(availW, CANVAS_WIDTH);
+  let h = w / aspect;
+  if (h > availH) {
+    h = availH;
+    w = h * aspect;
+  }
+  baseCanvasW = Math.floor(w);
+  baseCanvasH = Math.floor(h);
+}
+
+function applyCanvasZoom(nextZoom, preserveCenter = true) {
+  const clamped = clampZoom(nextZoom);
+  const oldCenterRatioX =
+    canvasViewport.scrollWidth > 0
+      ? (canvasViewport.scrollLeft + canvasViewport.clientWidth / 2) / canvasViewport.scrollWidth
+      : 0.5;
+  const oldCenterRatioY =
+    canvasViewport.scrollHeight > 0
+      ? (canvasViewport.scrollTop + canvasViewport.clientHeight / 2) / canvasViewport.scrollHeight
+      : 0.5;
+
+  currentZoom = clamped;
+  const pct = zoomToPercent(clamped);
+  canvasFrame.style.width = `${Math.round(baseCanvasW * clamped)}px`;
+  canvasFrame.style.height = `${Math.round(baseCanvasH * clamped)}px`;
+  zoomSlider.value = String(pct);
+  zoomReadout.textContent = `${pct}%`;
+  updateBodyState();
+
+  if (preserveCenter && clamped > 1) {
+    canvasViewport.scrollLeft = Math.max(
+      0,
+      oldCenterRatioX * canvasViewport.scrollWidth - canvasViewport.clientWidth / 2
+    );
+    canvasViewport.scrollTop = Math.max(
+      0,
+      oldCenterRatioY * canvasViewport.scrollHeight - canvasViewport.clientHeight / 2
+    );
+  }
+}
+
+function setZoomLaneOpen(open) {
+  clearTimeout(zoomHideTimer);
+  zoomLaneOpen = open;
+  zoomLane.dataset.open = String(open);
+  zoomLane.setAttribute('aria-hidden', String(!open));
+  btnZoom.setAttribute('aria-expanded', String(open));
+  if (open) {
+    zoomLane.classList.remove('opacity-0', 'pointer-events-none', 'translate-y-1');
+    zoomLane.classList.add('opacity-100', 'pointer-events-auto', 'translate-y-0');
+  } else {
+    zoomLane.classList.remove('opacity-100', 'pointer-events-auto', 'translate-y-0');
+    zoomLane.classList.add('opacity-0', 'pointer-events-none', 'translate-y-1');
+  }
+}
+
+// Desktop hover reveals slide lane and hides when mouse leaves
+zoomControl.addEventListener('pointerenter', (e) => {
+  if (e.pointerType === 'mouse') {
+    setZoomLaneOpen(true);
+  }
+});
+
+zoomControl.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse' && !isScrubbingZoom) {
+    zoomHideTimer = setTimeout(() => {
+      if (!isScrubbingZoom) setZoomLaneOpen(false);
+    }, 120);
+  }
+});
+
+// Tap toggles lane, or press-and-slide directly left/right on Zoom button scrubs zoom & hides on release
+let zoomLaneWasOpenAtDown = false;
+btnZoom.addEventListener('pointerdown', (e) => {
+  if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+  zoomLaneWasOpenAtDown = zoomLaneOpen;
+  zoomDragPointerId = e.pointerId;
+  zoomDragStartX = e.clientX;
+  zoomDragStartValue = currentZoom;
+  zoomDragMoved = false;
+  isScrubbingZoom = true;
+  setZoomLaneOpen(true);
+  try {
+    btnZoom.setPointerCapture(e.pointerId);
+  } catch {
+    // Safe fallback
+  }
+});
+
+btnZoom.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== zoomDragPointerId) return;
+  const dx = e.clientX - zoomDragStartX;
+  if (Math.abs(dx) > 4) {
+    zoomDragMoved = true;
+    const deltaZoom = (dx / 140) * (MAX_ZOOM - MIN_ZOOM);
+    applyCanvasZoom(zoomDragStartValue + deltaZoom);
+  }
+});
+
+function finishBtnZoomDrag(e) {
+  if (e.pointerId !== zoomDragPointerId) return;
+  try {
+    btnZoom.releasePointerCapture(e.pointerId);
+  } catch {
+    // Ignore
+  }
+  zoomDragPointerId = null;
+  isScrubbingZoom = false;
+  if (zoomDragMoved) {
+    // Slide-and-release directly on Zoom button hides the lane immediately
+    setZoomLaneOpen(false);
+  } else if (e.pointerType !== 'mouse' && zoomLaneWasOpenAtDown) {
+    setZoomLaneOpen(false);
+  }
+}
+
+btnZoom.addEventListener('pointerup', finishBtnZoomDrag);
+btnZoom.addEventListener('pointercancel', finishBtnZoomDrag);
+
+btnZoom.addEventListener('dblclick', () => {
+  applyCanvasZoom(MIN_ZOOM, false);
+});
+
+// Direct sliding inside the lane updates zoom live and hides cleanly when released
+zoomSlider.addEventListener('pointerdown', () => {
+  isScrubbingZoom = true;
+  setZoomLaneOpen(true);
+});
+
+zoomSlider.addEventListener('input', () => {
+  applyCanvasZoom(percentToZoom(Number(zoomSlider.value)));
+});
+
+function finishSliderRelease() {
+  isScrubbingZoom = false;
+  setZoomLaneOpen(false);
+}
+
+zoomSlider.addEventListener('pointerup', finishSliderRelease);
+zoomSlider.addEventListener('pointercancel', finishSliderRelease);
+zoomSlider.addEventListener('change', () => {
+  if (!isScrubbingZoom) return;
+  finishSliderRelease();
+});
+
+// Hide zoom lane on outside click or Escape
+document.addEventListener('pointerdown', (e) => {
+  if (zoomLaneOpen && !zoomControl.contains(e.target)) {
+    setZoomLaneOpen(false);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && zoomLaneOpen) {
+    setZoomLaneOpen(false);
+  }
+});
+
+// Two-finger touch panning when zoomed in on mobile
+let twoFingerPanLast = null;
+canvasViewport.addEventListener(
+  'touchstart',
+  (e) => {
+    if (e.touches.length === 2 && currentZoom > 1) {
+      // Cancel active single-finger drawing if switching to two-finger pan
+      if (activePointerId !== null && activeLocalStrokeId) {
+        const strokeId = activeLocalStrokeId;
+        boardState.activeStrokes.delete(strokeId);
+        activePointerId = null;
+        activeLocalStrokeId = null;
+        pendingSendPoints = [];
+        renderer.notifyActiveChanged();
+        updateDrawingPopup();
+      }
+      twoFingerPanLast = {
+        x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+        y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
+      };
+    }
+  },
+  { passive: true }
+);
+
+canvasViewport.addEventListener(
+  'touchmove',
+  (e) => {
+    if (e.touches.length === 2 && twoFingerPanLast && currentZoom > 1) {
+      const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      canvasViewport.scrollLeft -= mx - twoFingerPanLast.x;
+      canvasViewport.scrollTop -= my - twoFingerPanLast.y;
+      twoFingerPanLast = { x: mx, y: my };
+    }
+  },
+  { passive: true }
+);
+
+canvasViewport.addEventListener(
+  'touchend',
+  (e) => {
+    if (e.touches.length < 2) {
+      twoFingerPanLast = null;
+    }
+  },
+  { passive: true }
+);
+
+// Screenshot download button
+btnScreenshot.addEventListener('click', () => {
+  const dataUrl = renderer.exportPng();
+  if (!dataUrl) return;
+  const link = document.createElement('a');
+  link.href = dataUrl;
+  link.download = formatScreenshotFilename();
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+
+  clearTimeout(screenshotResetTimer);
+  btnScreenshotLabel.textContent = 'Saved';
+  screenshotResetTimer = setTimeout(() => {
+    btnScreenshotLabel.textContent = 'Screenshot';
+  }, 1500);
+});
+
+window.addEventListener('resize', () => {
+  measureBaseCanvasSize();
+  applyCanvasZoom(currentZoom, false);
+});
+
 // Connect socket immediately so joining is instantaneous
+measureBaseCanvasSize();
+applyCanvasZoom(MIN_ZOOM, false);
 connectWebSocket();
 updateBodyState();
 updateCanvasCursor();
@@ -556,7 +888,3 @@ if (params.get('autostart') === '1') {
     completeJoin(name);
   });
 }
-
-// Keep unused constants referenced logically
-void CANVAS_WIDTH;
-void CANVAS_HEIGHT;
