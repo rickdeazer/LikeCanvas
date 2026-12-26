@@ -1,8 +1,18 @@
+import {
+  SYMBOL_MAP,
+  DEFAULT_SYMBOL_COLOR,
+  ALLOWED_SYMBOL_COLORS,
+} from './symbolsDef.js';
+
 export const CANVAS_WIDTH = 1200;
 export const CANVAS_HEIGHT = 800;
 export const GRID_SPACING = 40;
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 3;
+export const MIN_SYMBOL_SIZE = 28;
+export const MAX_SYMBOL_SIZE = 600;
+export const USERNAME_STORAGE_KEY = 'likecanvas_user';
+export const USERNAME_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_HISTORY = 500;
 export const MAX_NAME_LENGTH = 24;
 export const MAX_POINTS_PER_BATCH = 64;
@@ -129,6 +139,8 @@ export function createBoardState() {
     activeStrokes: new Map(),
     /** @type {Set<string>} */
     seenIds: new Set(),
+    /** @type {Array<any>} */
+    symbols: [],
   };
 }
 
@@ -210,25 +222,183 @@ export function cancelActiveStrokesByAuthor(state, authorId) {
 }
 
 /**
- * Undo the most recent completed stroke equally for everyone on the board.
- * Returns the undone stroke, or null if history is empty.
+ * Validate and normalize a placed electrical symbol payload.
  */
-export function undoAction(state) {
-  if (state.history.length === 0) return null;
-  const stroke = state.history.pop();
-  state.redoStack.push(stroke);
-  return stroke;
+export function validateSymbolPayload(payload, fallbackAuthor = 'Guest', authorId = 'local') {
+  if (!payload || typeof payload.id !== 'string' || !payload.id.trim()) return null;
+  const def = SYMBOL_MAP.get(payload.symbolId);
+  if (!def) return null;
+
+  const widthRaw = typeof payload.width === 'number' && Number.isFinite(payload.width) ? payload.width : def.defaultW;
+  const heightRaw = typeof payload.height === 'number' && Number.isFinite(payload.height) ? payload.height : def.defaultH;
+  const width = Math.round(Math.max(MIN_SYMBOL_SIZE, Math.min(MAX_SYMBOL_SIZE, widthRaw)) * 10) / 10;
+  const height = Math.round(Math.max(MIN_SYMBOL_SIZE, Math.min(MAX_SYMBOL_SIZE, heightRaw)) * 10) / 10;
+
+  const xRaw = typeof payload.x === 'number' && Number.isFinite(payload.x) ? payload.x : CANVAS_WIDTH / 2;
+  const yRaw = typeof payload.y === 'number' && Number.isFinite(payload.y) ? payload.y : CANVAS_HEIGHT / 2;
+  const x = Math.round(Math.max(width / 2, Math.min(CANVAS_WIDTH - width / 2, xRaw)) * 10) / 10;
+  const y = Math.round(Math.max(height / 2, Math.min(CANVAS_HEIGHT - height / 2, yRaw)) * 10) / 10;
+
+  const colorUpper = typeof payload.color === 'string' ? payload.color.toUpperCase() : DEFAULT_SYMBOL_COLOR;
+  const color = ALLOWED_SYMBOL_COLORS.has(colorUpper) ? colorUpper : DEFAULT_SYMBOL_COLOR;
+
+  return {
+    id: payload.id.trim().slice(0, 64),
+    symbolId: def.id,
+    x,
+    y,
+    width,
+    height,
+    color,
+    authorId,
+    authorName: normalizeName(payload.authorName || fallbackAuthor).ok
+      ? normalizeName(payload.authorName || fallbackAuthor).name
+      : fallbackAuthor,
+  };
 }
 
 /**
- * Redo the most recently undone stroke equally for everyone on the board.
- * Returns the redone stroke, or null if redoStack is empty.
+ * Add a new placed symbol idempotently and record it in shared undo history.
+ */
+export function addSymbol(state, symbol, recordHistory = true) {
+  if (!symbol || !symbol.id) return false;
+  if (state.symbols.some((s) => s.id === symbol.id)) return false;
+  state.symbols.push({ ...symbol });
+  if (recordHistory) {
+    state.history.push({ opType: 'symbol:add', id: `op-${symbol.id}`, symbol: { ...symbol } });
+    state.redoStack = [];
+    if (state.history.length > MAX_HISTORY) {
+      const evicted = state.history.shift();
+      if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+    }
+  }
+  return true;
+}
+
+/**
+ * Update an existing symbol (move, resize, recolor).
+ * Set recordHistory=false for transient live drag frames and true on commit.
+ * @param {any} state
+ * @param {string} symbolId
+ * @param {any} patch
+ * @param {boolean} [recordHistory]
+ * @param {any} [previousSnapshot]
+ */
+export function updateSymbol(state, symbolId, patch, recordHistory = true, previousSnapshot = null) {
+  const idx = state.symbols.findIndex((s) => s.id === symbolId);
+  if (idx === -1) return null;
+  const current = state.symbols[idx];
+  const before = previousSnapshot ? { ...previousSnapshot } : { ...current };
+  const merged = validateSymbolPayload({ ...current, ...patch, id: current.id, symbolId: current.symbolId }, current.authorName, current.authorId);
+  if (!merged) return null;
+  state.symbols[idx] = merged;
+
+  if (recordHistory) {
+    const changed =
+      before.x !== merged.x ||
+      before.y !== merged.y ||
+      before.width !== merged.width ||
+      before.height !== merged.height ||
+      before.color !== merged.color;
+    if (changed) {
+      state.history.push({ opType: 'symbol:update', id: `op-upd-${symbolId}-${Date.now()}`, symbolId, before, after: { ...merged } });
+      state.redoStack = [];
+      if (state.history.length > MAX_HISTORY) {
+        const evicted = state.history.shift();
+        if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+      }
+    }
+  }
+  return merged;
+}
+
+/**
+ * Delete a placed symbol and record it in shared undo history.
+ */
+export function deleteSymbol(state, symbolId, recordHistory = true) {
+  const idx = state.symbols.findIndex((s) => s.id === symbolId);
+  if (idx === -1) return null;
+  const [removed] = state.symbols.splice(idx, 1);
+  if (recordHistory) {
+    state.history.push({ opType: 'symbol:delete', id: `op-del-${symbolId}-${Date.now()}`, symbolId, before: { ...removed } });
+    state.redoStack = [];
+    if (state.history.length > MAX_HISTORY) {
+      const evicted = state.history.shift();
+      if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+    }
+  }
+  return removed;
+}
+
+/**
+ * Find the topmost placed symbol containing a logical point (with comfortable touch padding).
+ */
+export function hitTestSymbol(symbols, point, padding = 6) {
+  if (!Array.isArray(symbols) || !point) return null;
+  for (let i = symbols.length - 1; i >= 0; i--) {
+    const s = symbols[i];
+    if (
+      point.x >= s.x - s.width / 2 - padding &&
+      point.x <= s.x + s.width / 2 + padding &&
+      point.y >= s.y - s.height / 2 - padding &&
+      point.y <= s.y + s.height / 2 + padding
+    ) {
+      return s;
+    }
+  }
+  return null;
+}
+
+function applySymbolOpUndo(state, op) {
+  if (op.opType === 'symbol:add') {
+    state.symbols = state.symbols.filter((s) => s.id !== op.symbol.id);
+  } else if (op.opType === 'symbol:update') {
+    const idx = state.symbols.findIndex((s) => s.id === op.symbolId);
+    if (idx !== -1) state.symbols[idx] = { ...op.before };
+  } else if (op.opType === 'symbol:delete') {
+    if (!state.symbols.some((s) => s.id === op.before.id)) {
+      state.symbols.push({ ...op.before });
+    }
+  }
+}
+
+function applySymbolOpRedo(state, op) {
+  if (op.opType === 'symbol:add') {
+    if (!state.symbols.some((s) => s.id === op.symbol.id)) {
+      state.symbols.push({ ...op.symbol });
+    }
+  } else if (op.opType === 'symbol:update') {
+    const idx = state.symbols.findIndex((s) => s.id === op.symbolId);
+    if (idx !== -1) state.symbols[idx] = { ...op.after };
+  } else if (op.opType === 'symbol:delete') {
+    state.symbols = state.symbols.filter((s) => s.id !== op.symbolId);
+  }
+}
+
+/**
+ * Undo the most recent completed action (stroke or symbol change) equally for everyone.
+ */
+export function undoAction(state) {
+  if (state.history.length === 0) return null;
+  const entry = state.history.pop();
+  if (entry && entry.opType) {
+    applySymbolOpUndo(state, entry);
+  }
+  state.redoStack.push(entry);
+  return entry;
+}
+
+/**
+ * Redo the most recently undone action (stroke or symbol change) equally for everyone.
  */
 export function redoAction(state) {
   if (state.redoStack.length === 0) return null;
-  const stroke = state.redoStack.pop();
-  state.history.push(stroke);
-  return stroke;
+  const entry = state.redoStack.pop();
+  if (entry && entry.opType) {
+    applySymbolOpRedo(state, entry);
+  }
+  state.history.push(entry);
+  return entry;
 }
 
 /**
@@ -328,6 +498,34 @@ export function formatScreenshotFilename(date = new Date()) {
 }
 
 /**
+ * Serialize a user's display name with a timestamp for 24-hour localStorage persistence.
+ */
+export function serializeSavedUser(name, nowMs = Date.now()) {
+  const check = normalizeName(name);
+  if (!check.ok) return null;
+  return JSON.stringify({ name: check.name, savedAt: nowMs });
+}
+
+/**
+ * Parse a saved username record from localStorage.
+ * Returns the normalized name if valid and younger than 24 hours, otherwise null.
+ */
+export function parseSavedUser(raw, nowMs = Date.now()) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (typeof parsed.savedAt !== 'number' || !Number.isFinite(parsed.savedAt)) return null;
+  if (nowMs < parsed.savedAt || nowMs - parsed.savedAt >= USERNAME_TTL_MS) return null;
+  const check = normalizeName(parsed.name);
+  return check.ok ? check.name : null;
+}
+
+/**
  * Serialize full board state for initial client sync / reconnect sync.
  */
 export function getSerializableState(state) {
@@ -335,6 +533,7 @@ export function getSerializableState(state) {
     width: CANVAS_WIDTH,
     height: CANVAS_HEIGHT,
     history: state.history,
+    symbols: state.symbols,
     activeStrokes: Array.from(state.activeStrokes.values()),
     canUndo: state.history.length > 0,
     canRedo: state.redoStack.length > 0,

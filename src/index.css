@@ -34,59 +34,285 @@ body {
   will-change: opacity, transform;
 }
 
-.popover-panel,
-.zoom-lane {
+.popover-panel {
   transition:
     opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
   will-change: opacity, transform;
 }
 
-.zoom-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  background: transparent;
+/* In-place morphing Zoom slider button: button itself becomes the slider while pressed */
+.zoom-morph-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  width: 82px;
+  border-radius: 12px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+  color: #1e293b;
+  font-size: 14px;
+  font-weight: 500;
+  overflow: hidden;
   cursor: pointer;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    width 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
 }
 
-.zoom-slider::-webkit-slider-runnable-track {
-  height: 6px;
+.zoom-morph-btn:hover {
+  background-color: #f8fafc;
+}
+
+.zoom-morph-btn[data-sliding="true"] {
+  width: min(210px, 56vw);
+  background-color: #f1f5f9;
+  border-color: #0f172a;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+  cursor: ew-resize;
+}
+
+.zoom-morph-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: rgba(15, 23, 42, 0.09);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.zoom-morph-btn[data-sliding="true"] .zoom-morph-fill {
+  opacity: 1;
+}
+
+.zoom-morph-track {
+  position: absolute;
+  left: 14px;
+  right: 48px;
+  top: 50%;
+  height: 4px;
+  transform: translateY(-50%);
   border-radius: 9999px;
-  background: #e2e8f0;
+  background: #cbd5e1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
 }
 
-.zoom-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 20px;
-  width: 20px;
+.zoom-morph-track-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 9999px;
+  background: #111827;
+}
+
+.zoom-morph-thumb {
+  position: absolute;
+  top: 50%;
+  width: 18px;
+  height: 18px;
   border-radius: 9999px;
   background: #111827;
   border: 2px solid #ffffff;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.28);
-  margin-top: -7px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.3);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }
 
-.zoom-slider::-moz-range-track {
-  height: 6px;
-  border-radius: 9999px;
-  background: #e2e8f0;
+.zoom-morph-readout {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 11px;
+  font-weight: 700;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
 }
 
-.zoom-slider::-moz-range-thumb {
-  height: 20px;
-  width: 20px;
-  border-radius: 9999px;
-  background: #111827;
-  border: 2px solid #ffffff;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.28);
+.zoom-morph-label {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.zoom-morph-btn[data-sliding="true"] .zoom-morph-label {
+  opacity: 0;
+}
+
+.zoom-morph-btn[data-sliding="true"] .zoom-morph-track,
+.zoom-morph-btn[data-sliding="true"] .zoom-morph-readout {
+  opacity: 1;
+}
+
+/* Responsive Workspace & Electrical Symbols Panel */
+.workspace-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Mobile Portrait (default): symbols strip sits right above the canvas */
+.symbols-panel {
+  order: 1;
+  width: 100%;
+  max-height: 112px;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+  flex-shrink: 0;
+  z-index: 15;
+}
+
+.symbols-close-btn {
+  display: none;
+}
+
+.symbols-toggle-btn {
+  display: none;
+}
+
+.symbols-backdrop {
+  display: none;
+}
+
+.canvas-area {
+  order: 2;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Mobile Landscape: canvas expands horizontally like a video, symbols slide in from right side */
+@media (orientation: landscape) and (max-height: 540px) {
+  .symbols-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    position: fixed;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 30;
+    min-height: 40px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.96);
+    border: 1px solid #cbd5e1;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .symbols-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.2);
+    z-index: 39;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+
+  .symbols-backdrop[data-open="true"] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .symbols-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(272px, 78vw);
+    max-height: none;
+    border-bottom: none;
+    border-left: 1px solid #e2e8f0;
+    box-shadow: -8px 0 28px rgba(15, 23, 42, 0.12);
+    z-index: 40;
+    transform: translateX(100%);
+    transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .symbols-panel[data-open="true"] {
+    transform: translateX(0);
+  }
+
+  .symbols-close-btn {
+    display: inline-flex;
+  }
+
+  .symbols-empty {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding-top: 24px;
+    padding-bottom: 24px;
+  }
+
+  .symbols-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Desktop / Laptop: canvas sits on the left, symbols panel sits persistently on the right */
+@media (min-width: 1024px) and (min-height: 541px) {
+  .workspace-shell {
+    flex-direction: row;
+  }
+
+  .canvas-area {
+    order: 1;
+  }
+
+  .symbols-panel {
+    order: 2;
+    width: 268px;
+    max-height: none;
+    height: 100%;
+    border-bottom: none;
+    border-left: 1px solid #e2e8f0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .drawing-popup,
   .popover-panel,
-  .zoom-lane {
+  .zoom-morph-btn,
+  .zoom-morph-fill,
+  .zoom-morph-track,
+  .zoom-morph-readout,
+  .zoom-morph-label,
+  .symbols-panel,
+  .symbols-backdrop {
     transition: none;
   }
 }

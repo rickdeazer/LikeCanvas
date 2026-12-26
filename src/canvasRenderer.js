@@ -1,4 +1,5 @@
 import { CANVAS_WIDTH, CANVAS_HEIGHT, GRID_SPACING } from '../shared/boardLogic.js';
+import { drawSymbolOnCanvas } from '../shared/symbolsDef.js';
 
 /**
  * Draw a smooth stroke onto a 2D context using quadratic Bézier midpoints.
@@ -186,13 +187,22 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   let rafId = 0;
   let currentHistory = [];
   let currentActive = new Map();
+  let currentSymbols = [];
 
   function rebuildCommittedInk() {
     committedCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     for (let i = 0; i < currentHistory.length; i++) {
-      renderStrokePath(committedCtx, currentHistory[i]);
+      const item = currentHistory[i];
+      if (!item || item.opType) continue;
+      renderStrokePath(committedCtx, item);
     }
     committedDirty = false;
+  }
+
+  function renderPlacedSymbols(targetCtx) {
+    for (let i = 0; i < currentSymbols.length; i++) {
+      drawSymbolOnCanvas(targetCtx, currentSymbols[i]);
+    }
   }
 
   function renderFrame() {
@@ -231,7 +241,10 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
       ctx.drawImage(liveInk, 0, 0);
     }
 
-    // 3. Draw live remote drawer cursor rings and name tags
+    // 3. Draw placed electronic symbols crisply on top of ink
+    renderPlacedSymbols(ctx);
+
+    // 4. Draw live remote drawer cursor rings and name tags
     renderRemoteCursors(ctx, currentActive, getSelfId());
     frameDirty = false;
   }
@@ -243,10 +256,16 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     }
   }
 
-  function setState(history, activeStrokes) {
+  function setState(history, activeStrokes, symbols = []) {
     currentHistory = history;
     currentActive = activeStrokes;
+    currentSymbols = symbols;
     committedDirty = true;
+    scheduleRender();
+  }
+
+  function setSymbols(symbols) {
+    currentSymbols = symbols;
     scheduleRender();
   }
 
@@ -317,6 +336,8 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
       outCtx.drawImage(liveInk, 0, 0);
     }
 
+    renderPlacedSymbols(outCtx);
+
     return out.toDataURL('image/png');
   }
 
@@ -332,6 +353,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
 
   return {
     setState,
+    setSymbols,
     notifyActiveChanged,
     appendCommittedStroke,
     invalidateCommitted,

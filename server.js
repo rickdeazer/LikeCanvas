@@ -13,6 +13,10 @@ import {
   appendPoints,
   endStroke,
   cancelActiveStrokesByAuthor,
+  validateSymbolPayload,
+  addSymbol,
+  updateSymbol,
+  deleteSymbol,
   undoAction,
   redoAction,
   getSerializableState,
@@ -153,12 +157,59 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'symbol:add': {
+        const symbol = validateSymbolPayload(message.symbol, client.name, client.id);
+        if (!symbol) return;
+        const added = addSymbol(boardState, symbol, true);
+        if (!added) return;
+        broadcast({
+          type: 'symbol:add',
+          symbol,
+          canUndo: boardState.history.length > 0,
+          canRedo: boardState.redoStack.length > 0,
+        });
+        break;
+      }
+
+      case 'symbol:update': {
+        if (typeof message.id !== 'string') return;
+        const commit = message.commit !== false;
+        const beforeSnap = message.before ? validateSymbolPayload(message.before, client.name, client.id) : null;
+        const updated = updateSymbol(boardState, message.id, message.patch || {}, commit, beforeSnap);
+        if (!updated) return;
+        broadcast(
+          {
+            type: 'symbol:update',
+            symbol: updated,
+            commit,
+            canUndo: boardState.history.length > 0,
+            canRedo: boardState.redoStack.length > 0,
+          },
+          commit ? null : client.id
+        );
+        break;
+      }
+
+      case 'symbol:delete': {
+        if (typeof message.id !== 'string') return;
+        const removed = deleteSymbol(boardState, message.id, true);
+        if (!removed) return;
+        broadcast({
+          type: 'symbol:delete',
+          id: removed.id,
+          canUndo: boardState.history.length > 0,
+          canRedo: boardState.redoStack.length > 0,
+        });
+        break;
+      }
+
       case 'board:undo': {
         const undone = undoAction(boardState);
         if (!undone) return;
         broadcast({
           type: 'board:undo',
-          strokeId: undone.id,
+          strokeId: undone.opType ? null : undone.id,
+          symbols: undone.opType ? boardState.symbols : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,
@@ -171,7 +222,8 @@ wss.on('connection', (ws) => {
         if (!redone) return;
         broadcast({
           type: 'board:redo',
-          stroke: redone,
+          stroke: redone.opType ? null : redone,
+          symbols: redone.opType ? boardState.symbols : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,

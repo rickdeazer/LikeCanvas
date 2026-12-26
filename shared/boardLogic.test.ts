@@ -18,6 +18,14 @@ import {
   zoomToPercent,
   percentToZoom,
   formatScreenshotFilename,
+  USERNAME_TTL_MS,
+  serializeSavedUser,
+  parseSavedUser,
+  validateSymbolPayload,
+  addSymbol,
+  updateSymbol,
+  deleteSymbol,
+  hitTestSymbol,
 } from './boardLogic.js';
 
 test('normalizeName trims whitespace and rejects empty strings', () => {
@@ -158,4 +166,58 @@ test('zoom helpers clamp cleanly and map between slider percent and scale factor
     formatScreenshotFilename(new Date(2026, 11, 24, 9, 5)),
     'likecanvas-2026-12-24-0905.png'
   );
+});
+
+test('saved username persists for 24 hours and expires cleanly thereafter', () => {
+  const baseTime = 1_700_000_000_000;
+  const serialized = serializeSavedUser('  Maya  ', baseTime);
+  assert.ok(serialized);
+  assert.equal(parseSavedUser(serialized, baseTime + 1000), 'Maya');
+  assert.equal(parseSavedUser(serialized, baseTime + USERNAME_TTL_MS - 1), 'Maya');
+  assert.equal(parseSavedUser(serialized, baseTime + USERNAME_TTL_MS), null);
+  assert.equal(parseSavedUser(serialized, baseTime - 1000), null);
+  assert.equal(parseSavedUser('not-json', baseTime), null);
+  assert.equal(parseSavedUser(null, baseTime), null);
+  assert.equal(serializeSavedUser('   ', baseTime), null);
+});
+
+test('placed symbols default to cyan+blue, hit-test cleanly, and participate in shared undo/redo', () => {
+  const board = createBoardState();
+  const sym = validateSymbolPayload(
+    { id: 'sym-1', symbolId: 'relay', x: 300, y: 250 },
+    'Maya',
+    'u1'
+  );
+  assert.ok(sym);
+  assert.equal(sym.color, '#0284C7');
+  assert.equal(addSymbol(board, sym, true), true);
+  assert.equal(addSymbol(board, sym, true), false); // idempotent
+  assert.equal(board.symbols.length, 1);
+
+  const hit = hitTestSymbol(board.symbols, { x: 300, y: 250 });
+  assert.equal(hit?.id, 'sym-1');
+  assert.equal(hitTestSymbol(board.symbols, { x: 900, y: 700 }), null);
+
+  const beforeMove = { ...sym };
+  const moved = updateSymbol(board, 'sym-1', { x: 500, y: 400, width: 140, color: '#DC2626' }, true, beforeMove);
+  assert.ok(moved);
+  assert.equal(moved.x, 500);
+  assert.equal(moved.width, 140);
+  assert.equal(moved.color, '#DC2626');
+
+  // Undo reverts move/resize/recolor back to cyan+blue original
+  undoAction(board);
+  assert.equal(board.symbols[0].x, 300);
+  assert.equal(board.symbols[0].color, '#0284C7');
+
+  // Redo reapplies update
+  redoAction(board);
+  assert.equal(board.symbols[0].x, 500);
+  assert.equal(board.symbols[0].color, '#DC2626');
+
+  // Delete + undo restores symbol
+  deleteSymbol(board, 'sym-1', true);
+  assert.equal(board.symbols.length, 0);
+  undoAction(board);
+  assert.equal(board.symbols.length, 1);
 });

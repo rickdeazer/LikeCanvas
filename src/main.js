@@ -4,118 +4,128 @@ import {
   CANVAS_HEIGHT,
   MIN_ZOOM,
   MAX_ZOOM,
+  USERNAME_STORAGE_KEY,
   PEN_PRESETS,
   ERASER_SIZE,
   createBoardState,
   startStroke,
   appendPoints,
   endStroke,
+  addSymbol,
+  updateSymbol,
+  deleteSymbol,
+  hitTestSymbol,
+  validateSymbolPayload,
   undoAction,
   redoAction,
   formatDrawingBanner,
   clampZoom,
   zoomToPercent,
-  percentToZoom,
   formatScreenshotFilename,
+  serializeSavedUser,
+  parseSavedUser,
 } from '../shared/boardLogic.js';
+import { DEFAULT_SYMBOL_COLOR } from '../shared/symbolsDef.js';
 import { createCanvasRenderer } from './canvasRenderer.js';
 import { createToolbar } from './toolbar.js';
 import { createJoinModal } from './joinModal.js';
+import { createSymbolsPanel } from './symbols.js';
+import { createSymbolOverlay } from './symbolOverlay.js';
 
 const appRoot = document.getElementById('app');
 
 appRoot.innerHTML = `
   <div id="toolbar-slot" class="w-full shrink-0"></div>
 
-  <main class="relative flex-1 min-h-0 w-full flex flex-col overflow-hidden bg-[#F3F4F6]">
-    <!-- Top floating popup showing who is currently drawing -->
-    <div
-      id="drawing-popup"
-      role="status"
-      aria-live="polite"
-      class="drawing-popup pointer-events-none absolute top-3 sm:top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/95 backdrop-blur-sm border border-slate-200 shadow-md shadow-slate-900/5 text-sm font-medium text-slate-800 whitespace-nowrap opacity-0 -translate-y-2"
-    >
-      <span id="drawing-popup-dot" class="w-2.5 h-2.5 rounded-full shrink-0" aria-hidden="true"></span>
-      <span id="drawing-popup-text"></span>
-    </div>
+  <div id="workspace-shell" class="workspace-shell bg-[#F3F4F6]">
+    <!-- Responsive electrical symbols panel: top strip on mobile portrait, right slide drawer on mobile landscape, right sidebar on desktop -->
+    <aside id="symbols-panel" class="symbols-panel"></aside>
+    <div id="symbols-backdrop" class="symbols-backdrop" data-open="false" aria-hidden="true"></div>
+    <button
+      type="button"
+      id="btn-symbols-toggle"
+      aria-label="Open symbols panel"
+      aria-expanded="false"
+      aria-controls="symbols-panel"
+      class="symbols-toggle-btn"
+    ></button>
 
-    <!-- Subtle reconnect banner when socket drops -->
-    <div
-      id="reconnect-banner"
-      role="alert"
-      hidden
-      class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-slate-900/90 text-white text-xs font-medium shadow-md"
-    >
-      Reconnecting to board…
-    </div>
+    <main id="canvas-area" class="canvas-area">
+      <!-- Top floating popup showing who is currently drawing -->
+      <div
+        id="drawing-popup"
+        role="status"
+        aria-live="polite"
+        class="drawing-popup pointer-events-none absolute top-3 sm:top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-4 py-1.5 rounded-full bg-white/95 backdrop-blur-sm border border-slate-200 shadow-md shadow-slate-900/5 text-sm font-medium text-slate-800 whitespace-nowrap opacity-0 -translate-y-2"
+      >
+        <span id="drawing-popup-dot" class="w-2.5 h-2.5 rounded-full shrink-0" aria-hidden="true"></span>
+        <span id="drawing-popup-text"></span>
+      </div>
 
-    <!-- Scrollable viewport so zoomed-in canvas can pan smoothly to any detail -->
-    <div
-      id="canvas-viewport"
-      class="flex-1 min-h-0 w-full overflow-auto flex"
-    >
-      <div class="m-auto shrink-0 p-2.5 sm:p-5">
-        <!-- Shared fixed-proportion canvas container (3:2 ratio, identical coordinate space for everyone) -->
-        <div
-          id="canvas-frame"
-          class="relative bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.06),0_10px_30px_rgba(15,23,42,0.04)] overflow-hidden"
-        >
-          <canvas
-            id="board-canvas"
-            data-testid="board-canvas"
-            class="canvas-surface block w-full h-full cursor-crosshair"
-            aria-label="Collaborative drawing canvas"
-          ></canvas>
+      <!-- Subtle reconnect banner when socket drops -->
+      <div
+        id="reconnect-banner"
+        role="alert"
+        hidden
+        class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-slate-900/90 text-white text-xs font-medium shadow-md"
+      >
+        Reconnecting to board…
+      </div>
+
+      <!-- Scrollable viewport so zoomed-in canvas can pan smoothly to any detail -->
+      <div
+        id="canvas-viewport"
+        class="flex-1 min-h-0 w-full overflow-auto flex"
+      >
+        <div class="m-auto shrink-0 p-2 sm:p-4">
+          <!-- Shared fixed-proportion canvas container (3:2 ratio, identical coordinate space for everyone) -->
+          <div
+            id="canvas-frame"
+            class="relative bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.06),0_10px_30px_rgba(15,23,42,0.04)]"
+          >
+            <canvas
+              id="board-canvas"
+              data-testid="board-canvas"
+              class="canvas-surface block w-full h-full cursor-crosshair rounded-2xl"
+              aria-label="Collaborative drawing canvas"
+            ></canvas>
+          </div>
         </div>
       </div>
-    </div>
-  </main>
+    </main>
+  </div>
 
   <footer class="relative z-20 shrink-0 w-full bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 pt-1.5 pb-1.5">
     <div class="w-full max-w-[1260px] mx-auto flex items-center justify-center gap-2.5 relative">
-      <!-- Disappearing Zoom control: button says "Zoom", hovering or tapping reveals the slide lane -->
-      <div id="zoom-control" class="relative flex items-center">
-        <div
-          id="zoom-lane"
-          data-open="false"
-          aria-hidden="true"
-          class="zoom-lane absolute bottom-[calc(100%+10px)] left-0 sm:left-1/2 sm:-translate-x-1/2 flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-white border border-slate-200 shadow-lg shadow-slate-900/10 opacity-0 pointer-events-none translate-y-1 z-40"
-        >
-          <input
-            id="zoom-slider"
-            type="range"
-            min="100"
-            max="300"
-            step="5"
-            value="100"
-            aria-label="Zoom level"
-            class="zoom-slider w-40 sm:w-48 h-6"
-          />
-          <span
-            id="zoom-readout"
-            class="text-xs font-semibold text-slate-700 tabular-nums w-10 text-right shrink-0"
-          >100%</span>
-        </div>
-
-        <button
-          type="button"
-          id="btn-zoom"
-          aria-label="Zoom"
-          aria-expanded="false"
-          aria-controls="zoom-lane"
-          title="Hover or tap and slide to zoom"
-          class="min-h-[38px] px-4 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 border border-slate-200 text-sm font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer touch-none select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
-        >
-          Zoom
-        </button>
-      </div>
+      <!-- In-place morphing Zoom button: pressing turns the button itself into a slider; releasing returns it to a button -->
+      <button
+        type="button"
+        id="btn-zoom"
+        role="slider"
+        aria-label="Zoom"
+        aria-valuemin="100"
+        aria-valuemax="300"
+        aria-valuenow="100"
+        aria-valuetext="100%"
+        data-sliding="false"
+        title="Press and slide left or right to zoom"
+        class="zoom-morph-btn shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+      >
+        <span id="zoom-morph-fill" class="zoom-morph-fill" style="width: 0%;" aria-hidden="true"></span>
+        <span class="zoom-morph-track" aria-hidden="true">
+          <span id="zoom-morph-track-fill" class="zoom-morph-track-fill" style="width: 0%;"></span>
+          <span id="zoom-morph-thumb" class="zoom-morph-thumb" style="left: 0%;"></span>
+        </span>
+        <span class="zoom-morph-label">Zoom</span>
+        <span id="zoom-morph-readout" class="zoom-morph-readout" aria-hidden="true">100%</span>
+      </button>
 
       <!-- Screenshot download button -->
       <button
         type="button"
         id="btn-screenshot"
         aria-label="Take screenshot"
-        class="min-h-[38px] px-3.5 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 border border-slate-200 flex items-center justify-center gap-1.5 text-sm font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+        class="min-h-[40px] px-3.5 rounded-xl bg-white hover:bg-slate-50 active:bg-slate-100 border border-slate-200 flex items-center justify-center gap-1.5 text-sm font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
@@ -138,6 +148,9 @@ appRoot.innerHTML = `
 `;
 
 const toolbarSlot = document.getElementById('toolbar-slot');
+const symbolsPanelEl = document.getElementById('symbols-panel');
+const symbolsToggleBtn = document.getElementById('btn-symbols-toggle');
+const symbolsBackdrop = document.getElementById('symbols-backdrop');
 const canvasViewport = document.getElementById('canvas-viewport');
 const canvasFrame = document.getElementById('canvas-frame');
 const canvasEl = document.getElementById('board-canvas');
@@ -146,11 +159,11 @@ const drawingPopupDot = document.getElementById('drawing-popup-dot');
 const drawingPopupText = document.getElementById('drawing-popup-text');
 const reconnectBanner = document.getElementById('reconnect-banner');
 const mobileOnlineCount = document.getElementById('mobile-online-count');
-const zoomControl = document.getElementById('zoom-control');
-const zoomLane = document.getElementById('zoom-lane');
-const zoomSlider = document.getElementById('zoom-slider');
-const zoomReadout = document.getElementById('zoom-readout');
 const btnZoom = document.getElementById('btn-zoom');
+const zoomMorphFill = document.getElementById('zoom-morph-fill');
+const zoomMorphTrackFill = document.getElementById('zoom-morph-track-fill');
+const zoomMorphThumb = document.getElementById('zoom-morph-thumb');
+const zoomMorphReadout = document.getElementById('zoom-morph-readout');
 const btnScreenshot = document.getElementById('btn-screenshot');
 const btnScreenshotLabel = document.getElementById('btn-screenshot-label');
 
@@ -235,6 +248,7 @@ function updateToolbarState() {
 function updateBodyState() {
   document.body.dataset.joined = String(joined);
   document.body.dataset.historyCount = String(boardState.history.length);
+  document.body.dataset.symbolCount = String(boardState.symbols.length);
   document.body.dataset.activeStrokes = String(boardState.activeStrokes.size);
   document.body.dataset.canUndo = String(canUndo);
   document.body.dataset.canRedo = String(canRedo);
@@ -314,6 +328,7 @@ function handleServerMessage(msg) {
       const s = msg.state;
       boardState.history = Array.isArray(s.history) ? s.history : [];
       boardState.redoStack = [];
+      boardState.symbols = Array.isArray(s.symbols) ? s.symbols : [];
       boardState.seenIds = new Set(boardState.history.map((item) => item.id));
       boardState.activeStrokes = new Map();
       if (Array.isArray(s.activeStrokes)) {
@@ -324,7 +339,8 @@ function handleServerMessage(msg) {
       canUndo = Boolean(s.canUndo);
       canRedo = Boolean(s.canRedo);
 
-      renderer.setState(boardState.history, boardState.activeStrokes);
+      renderer.setState(boardState.history, boardState.activeStrokes, boardState.symbols);
+      symbolOverlay.sync();
       updateToolbarState();
       updateDrawingPopup();
       updateBodyState();
@@ -361,7 +377,6 @@ function handleServerMessage(msg) {
     case 'stroke:end': {
       const strokeId = msg.id;
       const serverStroke = msg.stroke;
-      // Remove active stroke cleanly and commit idempotently
       const hadActive = boardState.activeStrokes.delete(strokeId);
       if (serverStroke && !boardState.seenIds.has(serverStroke.id)) {
         boardState.seenIds.add(serverStroke.id);
@@ -378,33 +393,87 @@ function handleServerMessage(msg) {
       break;
     }
 
-    case 'board:undo': {
-      const targetId = msg.strokeId;
-      const idx = boardState.history.findIndex((s) => s.id === targetId);
-      if (idx !== -1) {
-        const [removed] = boardState.history.splice(idx, 1);
-        boardState.redoStack.push(removed);
-      } else {
-        undoAction(boardState);
+    case 'symbol:add': {
+      if (msg.symbol && addSymbol(boardState, msg.symbol, false)) {
+        renderer.setSymbols(boardState.symbols);
       }
       canUndo = Boolean(msg.canUndo);
       canRedo = Boolean(msg.canRedo);
-      renderer.invalidateCommitted();
+      symbolOverlay.sync();
+      updateToolbarState();
+      updateBodyState();
+      break;
+    }
+
+    case 'symbol:update': {
+      if (msg.symbol && !symbolOverlay.isDragging()) {
+        updateSymbol(boardState, msg.symbol.id, msg.symbol, false);
+        renderer.setSymbols(boardState.symbols);
+        symbolOverlay.sync();
+      }
+      if (msg.commit) {
+        canUndo = Boolean(msg.canUndo);
+        canRedo = Boolean(msg.canRedo);
+        updateToolbarState();
+        updateBodyState();
+      }
+      break;
+    }
+
+    case 'symbol:delete': {
+      if (msg.id) {
+        deleteSymbol(boardState, msg.id, false);
+        if (symbolOverlay.getSelectedId() === msg.id) {
+          symbolOverlay.select(null);
+        }
+        renderer.setSymbols(boardState.symbols);
+      }
+      canUndo = Boolean(msg.canUndo);
+      canRedo = Boolean(msg.canRedo);
+      updateToolbarState();
+      updateBodyState();
+      break;
+    }
+
+    case 'board:undo': {
+      if (Array.isArray(msg.symbols)) {
+        boardState.symbols = msg.symbols;
+        renderer.setSymbols(boardState.symbols);
+        symbolOverlay.sync();
+      } else {
+        const targetId = msg.strokeId;
+        const idx = boardState.history.findIndex((s) => s.id === targetId);
+        if (idx !== -1) {
+          const [removed] = boardState.history.splice(idx, 1);
+          boardState.redoStack.push(removed);
+        } else {
+          undoAction(boardState);
+        }
+        renderer.invalidateCommitted();
+      }
+      canUndo = Boolean(msg.canUndo);
+      canRedo = Boolean(msg.canRedo);
       updateToolbarState();
       updateBodyState();
       break;
     }
 
     case 'board:redo': {
-      const stroke = msg.stroke;
-      if (stroke && !boardState.history.some((s) => s.id === stroke.id)) {
-        boardState.history.push(stroke);
-        boardState.seenIds.add(stroke.id);
-        boardState.redoStack = boardState.redoStack.filter((s) => s.id !== stroke.id);
-        renderer.appendCommittedStroke(stroke);
+      if (Array.isArray(msg.symbols)) {
+        boardState.symbols = msg.symbols;
+        renderer.setSymbols(boardState.symbols);
+        symbolOverlay.sync();
       } else {
-        redoAction(boardState);
-        renderer.invalidateCommitted();
+        const stroke = msg.stroke;
+        if (stroke && !boardState.history.some((s) => s.id === stroke.id)) {
+          boardState.history.push(stroke);
+          boardState.seenIds.add(stroke.id);
+          boardState.redoStack = boardState.redoStack.filter((s) => s.id !== stroke.id);
+          renderer.appendCommittedStroke(stroke);
+        } else {
+          redoAction(boardState);
+          renderer.invalidateCommitted();
+        }
       }
       canUndo = Boolean(msg.canUndo);
       canRedo = Boolean(msg.canRedo);
@@ -467,24 +536,11 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(connectWebSocket, delay);
 }
 
-// Unified Pointer Events drawing (touch, stylus, mouse)
-function onPointerDown(e) {
-  if (!joined) return;
-  if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
-  if (activePointerId !== null) return;
+// Unified Pointer Events drawing (with smart tap-to-select for placed symbols)
+let pendingSymbolTap = null;
 
-  toolbar.closePopovers();
-  const pt = renderer.clientToLogical(e.clientX, e.clientY);
-  if (!pt) return;
-
-  e.preventDefault();
-  try {
-    canvasEl.setPointerCapture(e.pointerId);
-  } catch {
-    // Safe fallback if pointer capture unavailable
-  }
-
-  activePointerId = e.pointerId;
+function beginStrokeAt(pointerId, pt) {
+  activePointerId = pointerId;
   const strokeId = generateStrokeId();
   activeLocalStrokeId = strokeId;
   pendingSendPoints = [];
@@ -521,8 +577,53 @@ function onPointerDown(e) {
   });
 }
 
+function onPointerDown(e) {
+  if (!joined) return;
+  if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+  if (activePointerId !== null || pendingSymbolTap !== null) return;
+
+  toolbar.closePopovers();
+  const pt = renderer.clientToLogical(e.clientX, e.clientY);
+  if (!pt) return;
+
+  e.preventDefault();
+  try {
+    canvasEl.setPointerCapture(e.pointerId);
+  } catch {
+    // Safe fallback if pointer capture unavailable
+  }
+
+  // If tapping a placed symbol with pen, wait briefly to see if it's a tap (select) or drag (draw)
+  const hitSym = activeTool === 'pen' ? hitTestSymbol(boardState.symbols, pt, 8) : null;
+  if (hitSym) {
+    pendingSymbolTap = { pointerId: e.pointerId, startPt: pt, symbolId: hitSym.id };
+    return;
+  }
+
+  // Tapping empty canvas deselects any currently selected symbol
+  if (symbolOverlay.getSelectedId()) {
+    symbolOverlay.select(null);
+  }
+
+  beginStrokeAt(e.pointerId, pt);
+}
+
 function onPointerMove(e) {
-  if (!joined || e.pointerId !== activePointerId || !activeLocalStrokeId) return;
+  if (!joined) return;
+
+  if (pendingSymbolTap && e.pointerId === pendingSymbolTap.pointerId) {
+    const pt = renderer.clientToLogical(e.clientX, e.clientY);
+    if (pt && Math.hypot(pt.x - pendingSymbolTap.startPt.x, pt.y - pendingSymbolTap.startPt.y) >= 6) {
+      const startPt = pendingSymbolTap.startPt;
+      pendingSymbolTap = null;
+      symbolOverlay.select(null);
+      beginStrokeAt(e.pointerId, startPt);
+      onPointerMove(e);
+    }
+    return;
+  }
+
+  if (e.pointerId !== activePointerId || !activeLocalStrokeId) return;
   e.preventDefault();
 
   // Capture coalesced high-frequency events for ultra-smooth video-like curves
@@ -546,6 +647,18 @@ function onPointerMove(e) {
 }
 
 function finishLocalStroke(e) {
+  if (pendingSymbolTap && e.pointerId === pendingSymbolTap.pointerId) {
+    const symId = pendingSymbolTap.symbolId;
+    pendingSymbolTap = null;
+    try {
+      canvasEl.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    symbolOverlay.select(symId);
+    return;
+  }
+
   if (e.pointerId !== activePointerId || !activeLocalStrokeId) return;
   const strokeId = activeLocalStrokeId;
 
@@ -567,7 +680,6 @@ function finishLocalStroke(e) {
     // Ignore
   }
 
-  // Optimistically commit locally while awaiting authoritative confirmation from server
   const committed = endStroke(boardState, strokeId);
   if (committed) {
     renderer.appendCommittedStroke(committed);
@@ -589,9 +701,28 @@ canvasEl.addEventListener('pointermove', onPointerMove);
 canvasEl.addEventListener('pointerup', finishLocalStroke);
 canvasEl.addEventListener('pointercancel', finishLocalStroke);
 
-// Keyboard shortcuts for Undo / Redo (equal for everyone)
+// Keyboard shortcuts for Undo / Redo / Delete selected symbol / Escape deselect
 window.addEventListener('keydown', (e) => {
   if (!joined) return;
+  const targetTag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+  const isTyping = targetTag === 'input' || targetTag === 'textarea';
+
+  if (e.key === 'Escape' && symbolOverlay.getSelectedId()) {
+    symbolOverlay.select(null);
+    return;
+  }
+
+  if (!isTyping && (e.key === 'Delete' || e.key === 'Backspace') && symbolOverlay.getSelectedId()) {
+    e.preventDefault();
+    const id = symbolOverlay.getSelectedId();
+    symbolOverlay.select(null);
+    deleteSymbol(boardState, id, true);
+    renderer.setSymbols(boardState.symbols);
+    sendWs({ type: 'symbol:delete', id });
+    updateBodyState();
+    return;
+  }
+
   const isMod = e.ctrlKey || e.metaKey;
   if (!isMod) return;
   const key = e.key.toLowerCase();
@@ -609,23 +740,98 @@ window.addEventListener('beforeunload', () => {
   if (ws) ws.close();
 });
 
+// Publisher-style symbol selection, resize squares, move, color bar & delete
+const symbolOverlay = createSymbolOverlay(canvasFrame, {
+  clientToLogical: (cx, cy) => renderer.clientToLogical(cx, cy),
+  getSymbol: (id) => boardState.symbols.find((s) => s.id === id) || null,
+  onLiveUpdate(id, patch) {
+    const updated = updateSymbol(boardState, id, patch, false);
+    if (!updated) return;
+    renderer.setSymbols(boardState.symbols);
+    sendWs({ type: 'symbol:update', id, patch, commit: false });
+  },
+  onCommitUpdate(id, patch, before) {
+    const updated = updateSymbol(boardState, id, patch, true, before);
+    if (!updated) return;
+    renderer.setSymbols(boardState.symbols);
+    symbolOverlay.sync();
+    sendWs({ type: 'symbol:update', id, patch, before, commit: true });
+    updateBodyState();
+  },
+  onDelete(id) {
+    deleteSymbol(boardState, id, true);
+    renderer.setSymbols(boardState.symbols);
+    sendWs({ type: 'symbol:delete', id });
+    updateBodyState();
+  },
+});
+
+function placeSymbolOnBoard(symbolId, logicalX, logicalY) {
+  if (!joined) return;
+  const sym = validateSymbolPayload(
+    {
+      id: `sym-${generateStrokeId()}`,
+      symbolId,
+      x: logicalX,
+      y: logicalY,
+      color: DEFAULT_SYMBOL_COLOR,
+    },
+    selfName || 'You',
+    selfId || 'local'
+  );
+  if (!sym) return;
+  if (addSymbol(boardState, sym, true)) {
+    renderer.setSymbols(boardState.symbols);
+    symbolOverlay.select(sym.id);
+    sendWs({ type: 'symbol:add', symbol: sym });
+    updateBodyState();
+  }
+}
+
+// Drag-and-drop electrical symbols straight from the Symbols panel onto the canvas
+canvasFrame.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+
+canvasFrame.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const symbolId = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+  if (!symbolId) return;
+  const pt = renderer.clientToLogical(e.clientX, e.clientY);
+  if (!pt) return;
+  placeSymbolOnBoard(symbolId, pt.x, pt.y);
+});
+
+// Mount responsive electrical symbols panel (tap places neatly in visible canvas center)
+createSymbolsPanel(symbolsPanelEl, symbolsToggleBtn, symbolsBackdrop, {
+  onSelectSymbol(sym) {
+    const vpRect = canvasViewport.getBoundingClientRect();
+    const centerPt = renderer.clientToLogical(
+      vpRect.left + vpRect.width / 2,
+      vpRect.top + vpRect.height / 2
+    );
+    placeSymbolOnBoard(
+      sym.id,
+      centerPt ? centerPt.x : CANVAS_WIDTH / 2,
+      centerPt ? centerPt.y : CANVAS_HEIGHT / 2
+    );
+  },
+});
+
 // Zoom state & layout management (preserves identical 3:2 proportion for everyone)
 let currentZoom = MIN_ZOOM;
 let baseCanvasW = 360;
 let baseCanvasH = 240;
-let zoomLaneOpen = false;
-let isScrubbingZoom = false;
 let zoomDragPointerId = null;
 let zoomDragStartX = 0;
 let zoomDragStartValue = 1;
-let zoomDragMoved = false;
-let zoomHideTimer = 0;
 let screenshotResetTimer = 0;
 
 function measureBaseCanvasSize() {
-  const pad = window.innerWidth >= 640 ? 40 : 20;
+  const pad = window.innerWidth >= 640 ? 32 : 16;
   const availW = Math.max(200, canvasViewport.clientWidth - pad);
-  const availH = Math.max(150, canvasViewport.clientHeight - pad);
+  const availH = Math.max(120, canvasViewport.clientHeight - pad);
   const aspect = CANVAS_WIDTH / CANVAS_HEIGHT;
   let w = Math.min(availW, CANVAS_WIDTH);
   let h = w / aspect;
@@ -635,6 +841,20 @@ function measureBaseCanvasSize() {
   }
   baseCanvasW = Math.floor(w);
   baseCanvasH = Math.floor(h);
+}
+
+function updateZoomButtonVisual(clamped) {
+  const pct = zoomToPercent(clamped);
+  const ratio = ((clamped - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM)) * 100;
+  const clampedRatio = Math.max(0, Math.min(100, ratio));
+
+  zoomMorphFill.style.width = `${clampedRatio}%`;
+  zoomMorphTrackFill.style.width = `${clampedRatio}%`;
+  zoomMorphThumb.style.left = `${clampedRatio}%`;
+  zoomMorphReadout.textContent = `${pct}%`;
+
+  btnZoom.setAttribute('aria-valuenow', String(pct));
+  btnZoom.setAttribute('aria-valuetext', `${pct}%`);
 }
 
 function applyCanvasZoom(nextZoom, preserveCenter = true) {
@@ -649,11 +869,9 @@ function applyCanvasZoom(nextZoom, preserveCenter = true) {
       : 0.5;
 
   currentZoom = clamped;
-  const pct = zoomToPercent(clamped);
   canvasFrame.style.width = `${Math.round(baseCanvasW * clamped)}px`;
   canvasFrame.style.height = `${Math.round(baseCanvasH * clamped)}px`;
-  zoomSlider.value = String(pct);
-  zoomReadout.textContent = `${pct}%`;
+  updateZoomButtonVisual(clamped);
   updateBodyState();
 
   if (preserveCenter && clamped > 1) {
@@ -668,47 +886,15 @@ function applyCanvasZoom(nextZoom, preserveCenter = true) {
   }
 }
 
-function setZoomLaneOpen(open) {
-  clearTimeout(zoomHideTimer);
-  zoomLaneOpen = open;
-  zoomLane.dataset.open = String(open);
-  zoomLane.setAttribute('aria-hidden', String(!open));
-  btnZoom.setAttribute('aria-expanded', String(open));
-  if (open) {
-    zoomLane.classList.remove('opacity-0', 'pointer-events-none', 'translate-y-1');
-    zoomLane.classList.add('opacity-100', 'pointer-events-auto', 'translate-y-0');
-  } else {
-    zoomLane.classList.remove('opacity-100', 'pointer-events-auto', 'translate-y-0');
-    zoomLane.classList.add('opacity-0', 'pointer-events-none', 'translate-y-1');
-  }
-}
-
-// Desktop hover reveals slide lane and hides when mouse leaves
-zoomControl.addEventListener('pointerenter', (e) => {
-  if (e.pointerType === 'mouse') {
-    setZoomLaneOpen(true);
-  }
-});
-
-zoomControl.addEventListener('pointerleave', (e) => {
-  if (e.pointerType === 'mouse' && !isScrubbingZoom) {
-    zoomHideTimer = setTimeout(() => {
-      if (!isScrubbingZoom) setZoomLaneOpen(false);
-    }, 120);
-  }
-});
-
-// Tap toggles lane, or press-and-slide directly left/right on Zoom button scrubs zoom & hides on release
-let zoomLaneWasOpenAtDown = false;
+// Pressing the Zoom button morphs the button itself into a horizontal slider;
+// sliding left/right adjusts zoom live, and releasing returns it to a normal button.
 btnZoom.addEventListener('pointerdown', (e) => {
   if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
-  zoomLaneWasOpenAtDown = zoomLaneOpen;
+  e.preventDefault();
   zoomDragPointerId = e.pointerId;
   zoomDragStartX = e.clientX;
   zoomDragStartValue = currentZoom;
-  zoomDragMoved = false;
-  isScrubbingZoom = true;
-  setZoomLaneOpen(true);
+  btnZoom.dataset.sliding = 'true';
   try {
     btnZoom.setPointerCapture(e.pointerId);
   } catch {
@@ -719,11 +905,8 @@ btnZoom.addEventListener('pointerdown', (e) => {
 btnZoom.addEventListener('pointermove', (e) => {
   if (e.pointerId !== zoomDragPointerId) return;
   const dx = e.clientX - zoomDragStartX;
-  if (Math.abs(dx) > 4) {
-    zoomDragMoved = true;
-    const deltaZoom = (dx / 140) * (MAX_ZOOM - MIN_ZOOM);
-    applyCanvasZoom(zoomDragStartValue + deltaZoom);
-  }
+  const deltaZoom = (dx / 130) * (MAX_ZOOM - MIN_ZOOM);
+  applyCanvasZoom(zoomDragStartValue + deltaZoom);
 });
 
 function finishBtnZoomDrag(e) {
@@ -734,13 +917,7 @@ function finishBtnZoomDrag(e) {
     // Ignore
   }
   zoomDragPointerId = null;
-  isScrubbingZoom = false;
-  if (zoomDragMoved) {
-    // Slide-and-release directly on Zoom button hides the lane immediately
-    setZoomLaneOpen(false);
-  } else if (e.pointerType !== 'mouse' && zoomLaneWasOpenAtDown) {
-    setZoomLaneOpen(false);
-  }
+  btnZoom.dataset.sliding = 'false';
 }
 
 btnZoom.addEventListener('pointerup', finishBtnZoomDrag);
@@ -750,38 +927,16 @@ btnZoom.addEventListener('dblclick', () => {
   applyCanvasZoom(MIN_ZOOM, false);
 });
 
-// Direct sliding inside the lane updates zoom live and hides cleanly when released
-zoomSlider.addEventListener('pointerdown', () => {
-  isScrubbingZoom = true;
-  setZoomLaneOpen(true);
-});
-
-zoomSlider.addEventListener('input', () => {
-  applyCanvasZoom(percentToZoom(Number(zoomSlider.value)));
-});
-
-function finishSliderRelease() {
-  isScrubbingZoom = false;
-  setZoomLaneOpen(false);
-}
-
-zoomSlider.addEventListener('pointerup', finishSliderRelease);
-zoomSlider.addEventListener('pointercancel', finishSliderRelease);
-zoomSlider.addEventListener('change', () => {
-  if (!isScrubbingZoom) return;
-  finishSliderRelease();
-});
-
-// Hide zoom lane on outside click or Escape
-document.addEventListener('pointerdown', (e) => {
-  if (zoomLaneOpen && !zoomControl.contains(e.target)) {
-    setZoomLaneOpen(false);
-  }
-});
-
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && zoomLaneOpen) {
-    setZoomLaneOpen(false);
+btnZoom.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    applyCanvasZoom(currentZoom + 0.1);
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+    e.preventDefault();
+    applyCanvasZoom(currentZoom - 0.1);
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    applyCanvasZoom(MIN_ZOOM, false);
   }
 });
 
@@ -791,7 +946,6 @@ canvasViewport.addEventListener(
   'touchstart',
   (e) => {
     if (e.touches.length === 2 && currentZoom > 1) {
-      // Cancel active single-finger drawing if switching to two-finger pan
       if (activePointerId !== null && activeLocalStrokeId) {
         const strokeId = activeLocalStrokeId;
         boardState.activeStrokes.delete(strokeId);
@@ -852,9 +1006,13 @@ btnScreenshot.addEventListener('click', () => {
   }, 1500);
 });
 
-window.addEventListener('resize', () => {
+const handleLayoutResize = () => {
   measureBaseCanvasSize();
   applyCanvasZoom(currentZoom, false);
+};
+window.addEventListener('resize', handleLayoutResize);
+window.addEventListener('orientationchange', () => {
+  setTimeout(handleLayoutResize, 120);
 });
 
 // Connect socket immediately so joining is instantaneous
@@ -864,13 +1022,41 @@ connectWebSocket();
 updateBodyState();
 updateCanvasCursor();
 
-// Handle name join flow (supports ?autostart=1 for automated inspection)
+// 24-hour remembered username helpers
+function loadRememberedName() {
+  try {
+    const raw = window.localStorage.getItem(USERNAME_STORAGE_KEY);
+    const saved = parseSavedUser(raw);
+    if (!saved && raw) {
+      window.localStorage.removeItem(USERNAME_STORAGE_KEY);
+    }
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
+function saveRememberedName(name) {
+  try {
+    const serialized = serializeSavedUser(name);
+    if (serialized) {
+      window.localStorage.setItem(USERNAME_STORAGE_KEY, serialized);
+    }
+  } catch {
+    // Ignore storage quota/privacy mode failures
+  }
+}
+
+// Handle name join flow (remembers username for 24 hours; supports ?autostart=1)
 const params = new URLSearchParams(window.location.search);
 let joinModal = null;
 
-function completeJoin(name) {
+function completeJoin(name, persist = true) {
   selfName = name;
   joined = true;
+  if (persist) {
+    saveRememberedName(name);
+  }
   if (joinModal) {
     joinModal.close();
     joinModal = null;
@@ -881,10 +1067,11 @@ function completeJoin(name) {
   updateBodyState();
 }
 
-if (params.get('autostart') === '1') {
-  completeJoin('Guest');
+const rememberedName = params.get('autostart') === '1' ? 'Guest' : loadRememberedName();
+if (rememberedName) {
+  completeJoin(rememberedName, params.get('autostart') !== '1');
 } else {
   joinModal = createJoinModal(appRoot, (name) => {
-    completeJoin(name);
+    completeJoin(name, true);
   });
 }
