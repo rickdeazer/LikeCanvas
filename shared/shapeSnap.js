@@ -351,3 +351,160 @@ export function hitTestStroke(history, point, threshold = 10) {
   }
   return null;
 }
+
+/**
+ * Strict hit-test right on the painted stroke line (not clearly above or below it).
+ */
+export function hitTestStrokeExact(history, point, extraTolerance = 2.5) {
+  return hitTestStroke(history, point, extraTolerance);
+}
+
+/**
+ * Return editable control points (ends and corners) for a selected stroke.
+ * For sharp lines and polylines every end and corner is editable with adjacent corners acting as fixed pivots.
+ * For open curved strokes the start and end points are editable with the opposite end acting as pivot.
+ */
+export function getEditableVertices(stroke) {
+  if (!stroke || stroke.opType || stroke.tool === 'eraser' || !Array.isArray(stroke.points)) {
+    return [];
+  }
+  const pts = stroke.points;
+  const len = pts.length;
+  if (len === 0) return [];
+  if (len === 1) {
+    return [{ index: 0, closedPairIndex: -1, warpPivotIndex: -1, x: pts[0].x, y: pts[0].y, kind: 'end' }];
+  }
+  if (len === 2) {
+    return [
+      { index: 0, closedPairIndex: -1, warpPivotIndex: -1, x: pts[0].x, y: pts[0].y, kind: 'end' },
+      { index: 1, closedPairIndex: -1, warpPivotIndex: -1, x: pts[1].x, y: pts[1].y, kind: 'end' },
+    ];
+  }
+
+  const isClosed = dist(pts[0], pts[len - 1]) <= 2.5;
+  if (stroke.sharp) {
+    const out = [];
+    const lastIdx = isClosed ? len - 2 : len - 1;
+    for (let i = 0; i <= lastIdx; i++) {
+      const closedPairIndex = isClosed && i === 0 ? len - 1 : -1;
+      const kind = !isClosed && (i === 0 || i === len - 1) ? 'end' : 'corner';
+      out.push({
+        index: i,
+        closedPairIndex,
+        warpPivotIndex: -1,
+        x: pts[i].x,
+        y: pts[i].y,
+        kind,
+      });
+    }
+    return out;
+  }
+
+  // Non-sharp closed loop (e.g. smooth circle): don't expose tearing corner handles
+  if (isClosed) {
+    return [];
+  }
+
+  // Non-sharp open freehand curve: allow stretching either end while opposite end stays pinned
+  return [
+    { index: 0, closedPairIndex: -1, warpPivotIndex: len - 1, x: pts[0].x, y: pts[0].y, kind: 'end' },
+    { index: len - 1, closedPairIndex: -1, warpPivotIndex: 0, x: pts[len - 1].x, y: pts[len - 1].y, kind: 'end' },
+  ];
+}
+
+/**
+ * Hit-test editable vertex handles of a selected stroke.
+ * Returns the closest handle within `hitRadius` logical pixels, or null.
+ */
+export function hitTestStrokeHandle(stroke, point, hitRadius = 12) {
+  if (!stroke || !point) return null;
+  const vertices = getEditableVertices(stroke);
+  let best = null;
+  let bestDist = hitRadius;
+  for (let i = 0; i < vertices.length; i++) {
+    const v = vertices[i];
+    const d = dist(point, v);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = v;
+    }
+  }
+  return best;
+}
+
+/**
+ * Move one editable vertex (end or corner) to `newPoint` while leaving adjacent corners/pivots fixed.
+ * For open non-sharp curves (`warpPivotIndex >= 0`), linearly interpolates displacement so the pivot stays pinned.
+ */
+export function applyVertexDrag(beforePoints, vertex, newPoint) {
+  if (!Array.isArray(beforePoints) || beforePoints.length === 0 || !vertex || !newPoint) {
+    return Array.isArray(beforePoints) ? beforePoints.map((p) => ({ ...p })) : [];
+  }
+  const target = clampPt(newPoint.x, newPoint.y);
+  const out = beforePoints.map((p) => ({ x: p.x, y: p.y }));
+
+  if (vertex.warpPivotIndex >= 0 && beforePoints.length > 2) {
+    const pivotIdx = vertex.warpPivotIndex;
+    const origEnd = beforePoints[vertex.index];
+    const dx = target.x - origEnd.x;
+    const dy = target.y - origEnd.y;
+    const span = Math.abs(vertex.index - pivotIdx) || 1;
+    for (let i = 0; i < out.length; i++) {
+      const weight = 1 - Math.abs(i - vertex.index) / span;
+      out[i] = clampPt(beforePoints[i].x + dx * weight, beforePoints[i].y + dy * weight);
+    }
+    return out;
+  }
+
+  out[vertex.index] = target;
+  if (vertex.closedPairIndex >= 0 && vertex.closedPairIndex < out.length) {
+    out[vertex.closedPairIndex] = { ...target };
+  }
+  return out;
+}
+
+/**
+ * Convert any stroke into a crisp straight line strictly from its first point to its last point.
+ */
+export function straightenStrokeEndToEnd(points) {
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const start = clampPt(points[0].x, points[0].y);
+  const end = clampPt(points[points.length - 1].x, points[points.length - 1].y);
+  if (dist(start, end) < 0.5) return null;
+  return { points: [start, end], sharp: true };
+}
+
+/**
+ * Convert any stroke into a crisp 90-degree right-angled path.
+ * Uses detected orthogonal corners if present; otherwise picks the closest L-bend corner connecting start to end.
+ */
+export function makeStrokeRightAngled(points) {
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const detected = detectRightAnglePolyline(points);
+  if (detected) {
+    return { points: detected.points, sharp: true };
+  }
+
+  const start = clampPt(points[0].x, points[0].y);
+  const end = clampPt(points[points.length - 1].x, points[points.length - 1].y);
+  if (Math.abs(end.x - start.x) < 4 || Math.abs(end.y - start.y) < 4) {
+    if (dist(start, end) < 0.5) return null;
+    return { points: [start, end], sharp: true };
+  }
+
+  const cornerHFirst = clampPt(end.x, start.y);
+  const cornerVFirst = clampPt(start.x, end.y);
+
+  let errH = 0;
+  let errV = 0;
+  for (let i = 1; i < points.length - 1; i++) {
+    const p = points[i];
+    errH += Math.min(perpendicularDistance(p, start, cornerHFirst), perpendicularDistance(p, cornerHFirst, end));
+    errV += Math.min(perpendicularDistance(p, start, cornerVFirst), perpendicularDistance(p, cornerVFirst, end));
+  }
+
+  const bestCorner = errH <= errV ? cornerHFirst : cornerVFirst;
+  return { points: [start, bestCorner, end], sharp: true };
+}
+
+

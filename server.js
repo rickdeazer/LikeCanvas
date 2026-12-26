@@ -14,6 +14,8 @@ import {
   discardActiveStroke,
   endStroke,
   moveStrokePoints,
+  updateStrokeStyle,
+  deleteStroke,
   cancelActiveStrokesByAuthor,
   validateSymbolPayload,
   addSymbol,
@@ -21,6 +23,8 @@ import {
   deleteSymbol,
   undoAction,
   redoAction,
+  clearBoard,
+  hasBoardContent,
   getSerializableState,
 } from './shared/boardLogic.js';
 
@@ -194,6 +198,44 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'stroke:update': {
+        if (typeof message.id !== 'string') return;
+        const updated = updateStrokeStyle(
+          boardState,
+          message.id,
+          {
+            color: message.color,
+            points: message.points,
+            sharp: message.sharp,
+          },
+          true
+        );
+        if (!updated) return;
+        broadcast({
+          type: 'stroke:update',
+          id: updated.id,
+          color: updated.color,
+          points: updated.points,
+          sharp: Boolean(updated.sharp),
+          canUndo: boardState.history.length > 0,
+          canRedo: boardState.redoStack.length > 0,
+        });
+        break;
+      }
+
+      case 'stroke:delete': {
+        if (typeof message.id !== 'string') return;
+        const removed = deleteStroke(boardState, message.id, true);
+        if (!removed) return;
+        broadcast({
+          type: 'stroke:delete',
+          id: removed.id,
+          canUndo: boardState.history.length > 0,
+          canRedo: boardState.redoStack.length > 0,
+        });
+        break;
+      }
+
       case 'symbol:add': {
         const symbol = validateSymbolPayload(message.symbol, client.name, client.id);
         if (!symbol) return;
@@ -240,21 +282,44 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'board:clear': {
+        const cleared = clearBoard(boardState, true);
+        if (!cleared) return;
+        broadcast({
+          type: 'board:clear',
+          state: getSerializableState(boardState),
+          byName: client.name,
+        });
+        break;
+      }
+
       case 'board:undo': {
         const undone = undoAction(boardState);
         if (!undone) return;
+        const isBoardClear = undone.opType === 'board:clear';
         const isStrokeMove = undone.opType === 'stroke:move';
-        const isSymbolOp = undone.opType && !isStrokeMove;
+        const isStrokeUpdate = undone.opType === 'stroke:update';
+        const isStrokeDelete = undone.opType === 'stroke:delete';
+        const isSymbolOp = undone.opType && !isBoardClear && !isStrokeMove && !isStrokeUpdate && !isStrokeDelete;
         broadcast({
           type: 'board:undo',
           strokeId: undone.opType ? null : undone.id,
           movedStroke: isStrokeMove
             ? { id: undone.strokeId, points: undone.beforePoints }
             : null,
+          updatedStroke: isStrokeUpdate
+            ? { id: undone.strokeId, ...undone.before }
+            : null,
+          restoredStroke: isStrokeDelete
+            ? { stroke: undone.stroke, index: undone.index }
+            : null,
+          deletedStrokeId: null,
           symbols: isSymbolOp ? boardState.symbols : null,
+          fullState: isBoardClear ? getSerializableState(boardState) : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,
+          canClear: hasBoardContent(boardState),
         });
         break;
       }
@@ -262,18 +327,28 @@ wss.on('connection', (ws) => {
       case 'board:redo': {
         const redone = redoAction(boardState);
         if (!redone) return;
+        const isBoardClear = redone.opType === 'board:clear';
         const isStrokeMove = redone.opType === 'stroke:move';
-        const isSymbolOp = redone.opType && !isStrokeMove;
+        const isStrokeUpdate = redone.opType === 'stroke:update';
+        const isStrokeDelete = redone.opType === 'stroke:delete';
+        const isSymbolOp = redone.opType && !isBoardClear && !isStrokeMove && !isStrokeUpdate && !isStrokeDelete;
         broadcast({
           type: 'board:redo',
           stroke: redone.opType ? null : redone,
           movedStroke: isStrokeMove
             ? { id: redone.strokeId, points: redone.afterPoints }
             : null,
+          updatedStroke: isStrokeUpdate
+            ? { id: redone.strokeId, ...redone.after }
+            : null,
+          restoredStroke: null,
+          deletedStrokeId: isStrokeDelete ? redone.strokeId : null,
           symbols: isSymbolOp ? boardState.symbols : null,
+          fullState: isBoardClear ? getSerializableState(boardState) : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,
+          canClear: hasBoardContent(boardState),
         });
         break;
       }

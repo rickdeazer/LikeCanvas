@@ -2,6 +2,8 @@ import {
   SYMBOL_MAP,
   DEFAULT_SYMBOL_COLOR,
   ALLOWED_SYMBOL_COLORS,
+  clampMarkerOffset,
+  normalizeSymbolRotation,
 } from './symbolsDef.js';
 
 export const CANVAS_WIDTH = 1200;
@@ -277,6 +279,109 @@ export function moveStrokePoints(state, strokeId, newPoints, recordHistory = tru
 }
 
 /**
+ * Update a committed stroke's color, points, and/or sharp flag with full shared undo/redo support.
+ * @param {any} state
+ * @param {string} strokeId
+ * @param {{ color?: string, points?: Array<any>, sharp?: boolean }} patch
+ * @param {boolean} [recordHistory]
+ */
+export function updateStrokeStyle(state, strokeId, patch, recordHistory = true) {
+  const stroke = state.history.find((item) => item && !item.opType && item.id === strokeId);
+  if (!stroke || stroke.tool === 'eraser' || !patch || typeof patch !== 'object') return null;
+
+  const before = {
+    color: stroke.color,
+    points: stroke.points.map((p) => ({ ...p })),
+    sharp: Boolean(stroke.sharp),
+  };
+
+  let nextColor = stroke.color;
+  if (typeof patch.color === 'string') {
+    const upper = patch.color.toUpperCase();
+    if (ALLOWED_COLOR_HEX.has(upper)) {
+      nextColor = upper;
+    }
+  }
+
+  let nextPoints = stroke.points;
+  if (Array.isArray(patch.points) && patch.points.length >= 2) {
+    const clean = [];
+    const cap = Math.min(patch.points.length, MAX_POINTS_PER_STROKE);
+    for (let i = 0; i < cap; i++) {
+      const pt = clampPoint(patch.points[i]);
+      if (pt) clean.push(pt);
+    }
+    if (clean.length >= 2) nextPoints = clean;
+  }
+
+  const nextSharp = typeof patch.sharp === 'boolean' ? patch.sharp : Boolean(stroke.sharp);
+  stroke.color = nextColor;
+  stroke.points = nextPoints;
+  stroke.sharp = nextSharp;
+
+  const after = {
+    color: stroke.color,
+    points: stroke.points.map((p) => ({ ...p })),
+    sharp: Boolean(stroke.sharp),
+  };
+
+  if (recordHistory) {
+    const changed =
+      before.color !== after.color ||
+      before.sharp !== after.sharp ||
+      before.points.length !== after.points.length ||
+      before.points.some((p, idx) => p.x !== after.points[idx].x || p.y !== after.points[idx].y);
+    if (changed) {
+      state.history.push({
+        opType: 'stroke:update',
+        id: `op-supd-${strokeId}-${Date.now()}`,
+        strokeId,
+        before,
+        after,
+      });
+      state.redoStack = [];
+      if (state.history.length > MAX_HISTORY) {
+        const evicted = state.history.shift();
+        if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+      }
+    }
+  }
+  return stroke;
+}
+
+/**
+ * Delete a committed stroke from the shared history and record an undoable op.
+ * @param {any} state
+ * @param {string} strokeId
+ * @param {boolean} [recordHistory]
+ */
+export function deleteStroke(state, strokeId, recordHistory = true) {
+  const idx = state.history.findIndex((item) => item && !item.opType && item.id === strokeId);
+  if (idx === -1) return null;
+  const [removed] = state.history.splice(idx, 1);
+  state.seenIds.delete(removed.id);
+
+  if (recordHistory) {
+    state.history.push({
+      opType: 'stroke:delete',
+      id: `op-sdel-${strokeId}-${Date.now()}`,
+      strokeId: removed.id,
+      index: idx,
+      stroke: {
+        ...removed,
+        points: Array.isArray(removed.points) ? removed.points.map((p) => ({ ...p })) : [],
+      },
+    });
+    state.redoStack = [];
+    if (state.history.length > MAX_HISTORY) {
+      const evicted = state.history.shift();
+      if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+    }
+  }
+  return removed;
+}
+
+/**
  * Cancel/discard an active stroke (e.g. if a user disconnects mid-stroke).
  */
 export function cancelActiveStrokesByAuthor(state, authorId) {
@@ -315,7 +420,8 @@ export function validateSymbolPayload(payload, fallbackAuthor = 'Guest', authorI
   const colorUpper = typeof payload.color === 'string' ? payload.color.toUpperCase() : DEFAULT_SYMBOL_COLOR;
   const color = ALLOWED_SYMBOL_COLORS.has(colorUpper) ? colorUpper : DEFAULT_SYMBOL_COLOR;
 
-  return {
+  /** @type {any} */
+  const normalized = {
     id: payload.id.trim().slice(0, 64),
     symbolId: def.id,
     x,
@@ -323,11 +429,16 @@ export function validateSymbolPayload(payload, fallbackAuthor = 'Guest', authorI
     width,
     height,
     color,
+    rotation: normalizeSymbolRotation(payload.rotation),
     authorId,
     authorName: normalizeName(payload.authorName || fallbackAuthor).ok
       ? normalizeName(payload.authorName || fallbackAuthor).name
       : fallbackAuthor,
   };
+  if (def.hasMovableMarker) {
+    normalized.markerOffset = clampMarkerOffset(def, payload.markerOffset);
+  }
+  return normalized;
 }
 
 /**
@@ -372,7 +483,9 @@ export function updateSymbol(state, symbolId, patch, recordHistory = true, previ
       before.y !== merged.y ||
       before.width !== merged.width ||
       before.height !== merged.height ||
-      before.color !== merged.color;
+      before.color !== merged.color ||
+      before.markerOffset !== merged.markerOffset ||
+      normalizeSymbolRotation(before.rotation) !== normalizeSymbolRotation(merged.rotation);
     if (changed) {
       state.history.push({ opType: 'symbol:update', id: `op-upd-${symbolId}-${Date.now()}`, symbolId, before, after: { ...merged } });
       state.redoStack = [];
@@ -437,6 +550,20 @@ function applySymbolOpUndo(state, op) {
     if (stroke && Array.isArray(op.beforePoints)) {
       stroke.points = op.beforePoints.map((p) => ({ ...p }));
     }
+  } else if (op.opType === 'stroke:update') {
+    const stroke = state.history.find((item) => item && !item.opType && item.id === op.strokeId);
+    if (stroke && op.before) {
+      stroke.color = op.before.color;
+      stroke.sharp = Boolean(op.before.sharp);
+      stroke.points = op.before.points.map((p) => ({ ...p }));
+    }
+  } else if (op.opType === 'stroke:delete') {
+    if (op.stroke && !state.history.some((item) => item && !item.opType && item.id === op.strokeId)) {
+      const restore = { ...op.stroke, points: op.stroke.points.map((p) => ({ ...p })) };
+      const insertAt = Math.max(0, Math.min(state.history.length, op.index ?? state.history.length));
+      state.history.splice(insertAt, 0, restore);
+      state.seenIds.add(restore.id);
+    }
   }
 }
 
@@ -455,15 +582,90 @@ function applySymbolOpRedo(state, op) {
     if (stroke && Array.isArray(op.afterPoints)) {
       stroke.points = op.afterPoints.map((p) => ({ ...p }));
     }
+  } else if (op.opType === 'stroke:update') {
+    const stroke = state.history.find((item) => item && !item.opType && item.id === op.strokeId);
+    if (stroke && op.after) {
+      stroke.color = op.after.color;
+      stroke.sharp = Boolean(op.after.sharp);
+      stroke.points = op.after.points.map((p) => ({ ...p }));
+    }
+  } else if (op.opType === 'stroke:delete') {
+    const idx = state.history.findIndex((item) => item && !item.opType && item.id === op.strokeId);
+    if (idx !== -1) {
+      const [removed] = state.history.splice(idx, 1);
+      state.seenIds.delete(removed.id);
+    }
   }
 }
 
 /**
- * Undo the most recent completed action (stroke or symbol change) equally for everyone.
+ * Return true when the board currently has at least one visible stroke or placed symbol.
+ */
+export function hasBoardContent(state) {
+  if (!state) return false;
+  if (Array.isArray(state.symbols) && state.symbols.length > 0) return true;
+  if (Array.isArray(state.history) && state.history.some((item) => item && !item.opType)) return true;
+  return false;
+}
+
+/**
+ * Clear all strokes and symbols from the board as a single undoable operation.
+ */
+export function clearBoard(state, recordHistory = true) {
+  if (!state || !hasBoardContent(state)) return null;
+
+  const beforeHistory = state.history.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    if (Array.isArray(item.points)) {
+      return { ...item, points: item.points.map((p) => ({ ...p })) };
+    }
+    return { ...item };
+  });
+  const beforeSymbols = state.symbols.map((s) => ({ ...s }));
+  const beforeSeenIds = Array.from(state.seenIds);
+
+  state.activeStrokes.clear();
+  state.symbols = [];
+  state.seenIds.clear();
+
+  const clearOp = {
+    opType: 'board:clear',
+    id: `op-clear-${Date.now()}`,
+    beforeHistory,
+    beforeSymbols,
+    beforeSeenIds,
+  };
+
+  if (recordHistory) {
+    state.history = [clearOp];
+    state.redoStack = [];
+  } else {
+    state.history = [];
+  }
+  return clearOp;
+}
+
+/**
+ * Undo the most recent completed action (stroke, symbol, or clear) equally for everyone.
  */
 export function undoAction(state) {
   if (state.history.length === 0) return null;
   const entry = state.history.pop();
+  if (entry && entry.opType === 'board:clear') {
+    state.history = Array.isArray(entry.beforeHistory)
+      ? entry.beforeHistory.map((item) =>
+          item && Array.isArray(item.points)
+            ? { ...item, points: item.points.map((p) => ({ ...p })) }
+            : { ...item }
+        )
+      : [];
+    state.symbols = Array.isArray(entry.beforeSymbols)
+      ? entry.beforeSymbols.map((s) => ({ ...s }))
+      : [];
+    state.seenIds = new Set(Array.isArray(entry.beforeSeenIds) ? entry.beforeSeenIds : []);
+    state.redoStack.push(entry);
+    return entry;
+  }
   if (entry && entry.opType) {
     applySymbolOpUndo(state, entry);
   }
@@ -472,11 +674,18 @@ export function undoAction(state) {
 }
 
 /**
- * Redo the most recently undone action (stroke or symbol change) equally for everyone.
+ * Redo the most recently undone action (stroke, symbol, or clear) equally for everyone.
  */
 export function redoAction(state) {
   if (state.redoStack.length === 0) return null;
   const entry = state.redoStack.pop();
+  if (entry && entry.opType === 'board:clear') {
+    state.activeStrokes.clear();
+    state.symbols = [];
+    state.seenIds.clear();
+    state.history = [entry];
+    return entry;
+  }
   if (entry && entry.opType) {
     applySymbolOpRedo(state, entry);
   }
@@ -609,6 +818,30 @@ export function parseSavedUser(raw, nowMs = Date.now()) {
 }
 
 /**
+ * Compute clamped thumbstick offset and normalized velocity (-1..1) for the zoom pan joystick.
+ */
+export function computeJoystickVector(dx, dy, maxRadius = 26, deadZone = 3) {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { knobX: 0, knobY: 0, nx: 0, ny: 0 };
+  }
+  const dist = Math.hypot(dx, dy);
+  if (dist <= deadZone || maxRadius <= 0) {
+    return { knobX: 0, knobY: 0, nx: 0, ny: 0 };
+  }
+  const clampedDist = Math.min(dist, maxRadius);
+  const scale = clampedDist / dist;
+  const knobX = Math.round(dx * scale * 10) / 10;
+  const knobY = Math.round(dy * scale * 10) / 10;
+  const normMag = (clampedDist - deadZone) / Math.max(1, maxRadius - deadZone);
+  return {
+    knobX,
+    knobY,
+    nx: Math.round(((dx / dist) * normMag) * 1000) / 1000,
+    ny: Math.round(((dy / dist) * normMag) * 1000) / 1000,
+  };
+}
+
+/**
  * Serialize full board state for initial client sync / reconnect sync.
  */
 export function getSerializableState(state) {
@@ -620,5 +853,6 @@ export function getSerializableState(state) {
     activeStrokes: Array.from(state.activeStrokes.values()),
     canUndo: state.history.length > 0,
     canRedo: state.redoStack.length > 0,
+    canClear: hasBoardContent(state),
   };
 }

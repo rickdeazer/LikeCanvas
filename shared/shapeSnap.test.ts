@@ -6,6 +6,12 @@ import {
   detectStraightLine,
   detectRightAnglePolyline,
   hitTestStroke,
+  hitTestStrokeExact,
+  getEditableVertices,
+  hitTestStrokeHandle,
+  applyVertexDrag,
+  straightenStrokeEndToEnd,
+  makeStrokeRightAngled,
 } from './shapeSnap.js';
 
 test('detectStraightLine straightens wobbly near-horizontal line perfectly level', () => {
@@ -90,3 +96,90 @@ test('hitTestStroke finds topmost drawn pen line accurately and skips eraser', (
   assert.equal(hitTestStroke(history, { x: 130, y: 104 })?.id, 's1');
   assert.equal(hitTestStroke(history, { x: 500, y: 500 }), null);
 });
+
+test('hitTestStrokeExact only matches directly on the line, not above or below it', () => {
+  const history = [
+    { id: 'line', tool: 'pen', size: 6, points: [{ x: 100, y: 200 }, { x: 400, y: 200 }] },
+  ];
+  assert.equal(hitTestStrokeExact(history, { x: 200, y: 200 })?.id, 'line');
+  assert.equal(hitTestStrokeExact(history, { x: 200, y: 204 })?.id, 'line');
+  // 10px above or below should miss so drawing nearby is unaffected
+  assert.equal(hitTestStrokeExact(history, { x: 200, y: 190 }), null);
+  assert.equal(hitTestStrokeExact(history, { x: 200, y: 210 }), null);
+});
+
+test('vertex handles stretch only the dragged end/corner while keeping the immediate corner pivot fixed', () => {
+  const lBend = {
+    id: 'l1',
+    tool: 'pen',
+    size: 6,
+    sharp: true,
+    points: [
+      { x: 100, y: 200 },
+      { x: 300, y: 200 },
+      { x: 300, y: 400 },
+    ],
+  };
+  const verts = getEditableVertices(lBend);
+  assert.equal(verts.length, 3);
+  assert.equal(verts[0].kind, 'end');
+  assert.equal(verts[1].kind, 'corner');
+  assert.equal(verts[2].kind, 'end');
+
+  // Hit-test the start endpoint and stretch it to (80, 120.5)
+  const startHandle = hitTestStrokeHandle(lBend, { x: 102, y: 201 });
+  assert.ok(startHandle);
+  assert.equal(startHandle.index, 0);
+
+  const afterEndDrag = applyVertexDrag(lBend.points, startHandle, { x: 80, y: 120.5 });
+  assert.deepEqual(afterEndDrag[0], { x: 80, y: 120.5 });
+  // Immediate corner pivot AND other end MUST stay completely unmoved
+  assert.deepEqual(afterEndDrag[1], { x: 300, y: 200 });
+  assert.deepEqual(afterEndDrag[2], { x: 300, y: 400 });
+
+  // Closed rectangle keeps shared start/end corner joined when dragged
+  const rect = {
+    id: 'r1',
+    tool: 'pen',
+    size: 6,
+    sharp: true,
+    points: [
+      { x: 100, y: 100 },
+      { x: 200, y: 100 },
+      { x: 200, y: 200 },
+      { x: 100, y: 200 },
+      { x: 100, y: 100 },
+    ],
+  };
+  const rectVerts = getEditableVertices(rect);
+  assert.equal(rectVerts.length, 4);
+  const afterRectDrag = applyVertexDrag(rect.points, rectVerts[0], { x: 85, y: 90 });
+  assert.deepEqual(afterRectDrag[0], { x: 85, y: 90 });
+  assert.deepEqual(afterRectDrag[4], { x: 85, y: 90 });
+  assert.deepEqual(afterRectDrag[1], { x: 200, y: 100 });
+});
+
+test('straightenStrokeEndToEnd and makeStrokeRightAngled reshape lines cleanly', () => {
+  const curvy = [
+    { x: 100, y: 100 },
+    { x: 200, y: 110 },
+    { x: 290, y: 150 },
+    { x: 300, y: 300 },
+  ];
+  const straight = straightenStrokeEndToEnd(curvy);
+  assert.ok(straight);
+  assert.equal(straight.sharp, true);
+  assert.deepEqual(straight.points, [{ x: 100, y: 100 }, { x: 300, y: 300 }]);
+
+  const rightAngled = makeStrokeRightAngled(curvy);
+  assert.ok(rightAngled);
+  assert.equal(rightAngled.sharp, true);
+  assert.equal(rightAngled.points.length, 3);
+  // Picks the upper-right corner (300, 100) since the curve bows toward the top-right
+  assert.deepEqual(rightAngled.points, [
+    { x: 100, y: 100 },
+    { x: 300, y: 100 },
+    { x: 300, y: 300 },
+  ]);
+});
+

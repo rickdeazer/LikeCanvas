@@ -139,28 +139,34 @@ export const CUSTOM_SYMBOLS = [
   {
     id: 'connected',
     label: 'Connected',
-    vw: 90,
-    vh: 90,
-    defaultW: 86,
-    defaultH: 86,
+    vw: 120,
+    vh: 50,
+    defaultW: 120,
+    defaultH: 50,
+    hasMovableMarker: true,
+    markerMin: 0.12,
+    markerMax: 0.88,
+    markerLabel: 'dot',
     primitives: [
-      { kind: 'line', x1: 45, y1: 6, x2: 45, y2: 84 },
-      { kind: 'line', x1: 6, y1: 45, x2: 84, y2: 45 },
-      { kind: 'circle', cx: 45, cy: 45, r: 5.5, fill: true },
+      { kind: 'line', x1: 4, y1: 25, x2: 116, y2: 25 },
+      { kind: 'circle', cx: 60, cy: 25, r: 5.5, fill: true },
     ],
   },
   {
     id: 'bridge',
     label: 'Jump over',
-    vw: 90,
-    vh: 90,
-    defaultW: 86,
-    defaultH: 86,
+    vw: 120,
+    vh: 56,
+    defaultW: 120,
+    defaultH: 56,
+    hasMovableMarker: true,
+    markerMin: 0.18,
+    markerMax: 0.82,
+    markerLabel: 'bump',
     primitives: [
-      { kind: 'line', x1: 45, y1: 6, x2: 45, y2: 84 },
-      { kind: 'line', x1: 6, y1: 45, x2: 34, y2: 45 },
-      { kind: 'arcTop', cx: 45, cy: 45, r: 11 },
-      { kind: 'line', x1: 56, y1: 45, x2: 84, y2: 45 },
+      { kind: 'line', x1: 4, y1: 34, x2: 48, y2: 34 },
+      { kind: 'arcTop', cx: 60, cy: 34, r: 12 },
+      { kind: 'line', x1: 72, y1: 34, x2: 116, y2: 34 },
     ],
   },
   {
@@ -180,10 +186,93 @@ export const CUSTOM_SYMBOLS = [
 export const SYMBOL_MAP = new Map(CUSTOM_SYMBOLS.map((s) => [s.id, s]));
 
 /**
+ * Normalize a symbol rotation angle to a clean multiple of 90 degrees (0, 90, 180, or 270).
+ */
+export function normalizeSymbolRotation(rawRotation) {
+  if (typeof rawRotation !== 'number' || !Number.isFinite(rawRotation)) return 0;
+  const snapped = Math.round(rawRotation / 90) * 90;
+  return ((snapped % 360) + 360) % 360;
+}
+
+/**
+ * Clamp a normalized marker offset (0..1) along the horizontal wire for movable-marker symbols.
+ */
+export function clampMarkerOffset(def, rawOffset) {
+  const min = typeof def?.markerMin === 'number' ? def.markerMin : 0.12;
+  const max = typeof def?.markerMax === 'number' ? def.markerMax : 0.88;
+  const val = typeof rawOffset === 'number' && Number.isFinite(rawOffset) ? rawOffset : 0.5;
+  return Math.round(Math.max(min, Math.min(max, val)) * 1000) / 1000;
+}
+
+/**
+ * Compute the marker geometry in normalized symbol viewBox coordinates for Connected/Jump over.
+ */
+export function getSymbolMarkerGeometry(def, rawOffset = 0.5) {
+  if (!def || !def.hasMovableMarker) return null;
+  const offset = clampMarkerOffset(def, rawOffset);
+  const wireStart = 4;
+  const wireEnd = def.vw - 4;
+  const markerX = wireStart + (wireEnd - wireStart) * offset;
+
+  if (def.id === 'connected') {
+    return {
+      offset,
+      wireStart,
+      wireEnd,
+      wireY: 25,
+      markerX,
+      markerY: 25,
+      handleX: markerX,
+      handleY: 25,
+      r: 5.5,
+    };
+  }
+  if (def.id === 'bridge') {
+    const r = 12;
+    return {
+      offset,
+      wireStart,
+      wireEnd,
+      wireY: 34,
+      markerX,
+      markerY: 34,
+      handleX: markerX,
+      handleY: 34 - r,
+      r,
+    };
+  }
+  return null;
+}
+
+/**
+ * Return the effective drawing primitives for a symbol (applying movable markerOffset if applicable).
+ */
+export function getSymbolPrimitives(def, markerOffset = 0.5) {
+  const geo = getSymbolMarkerGeometry(def, markerOffset);
+  if (!geo) return def.primitives;
+
+  if (def.id === 'connected') {
+    return [
+      { kind: 'line', x1: geo.wireStart, y1: geo.wireY, x2: geo.wireEnd, y2: geo.wireY },
+      { kind: 'circle', cx: geo.markerX, cy: geo.markerY, r: geo.r, fill: true },
+    ];
+  }
+  if (def.id === 'bridge') {
+    return [
+      { kind: 'line', x1: geo.wireStart, y1: geo.wireY, x2: Math.max(geo.wireStart, geo.markerX - geo.r), y2: geo.wireY },
+      { kind: 'arcTop', cx: geo.markerX, cy: geo.markerY, r: geo.r },
+      { kind: 'line', x1: Math.min(geo.wireEnd, geo.markerX + geo.r), y1: geo.wireY, x2: geo.wireEnd, y2: geo.wireY },
+    ];
+  }
+  return def.primitives;
+}
+
+/**
  * Render a symbol definition as a crisp inline SVG markup string.
  */
-export function renderSymbolSvg(def, color = DEFAULT_SYMBOL_COLOR, strokeWidth = 2.4) {
-  const parts = def.primitives.map((p) => {
+export function renderSymbolSvg(def, color = DEFAULT_SYMBOL_COLOR, strokeWidth = 2.4, markerOffset = 0.5) {
+  const primitives = getSymbolPrimitives(def, markerOffset);
+  const parts = primitives.map((p) => {
     switch (p.kind) {
       case 'line':
         return `<line x1="${p.x1}" y1="${p.y1}" x2="${p.x2}" y2="${p.y2}" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" />`;
@@ -221,16 +310,23 @@ export function drawSymbolOnCanvas(ctx, placed) {
   if (!def) return;
 
   const color = placed.color || DEFAULT_SYMBOL_COLOR;
-  const left = placed.x - placed.width / 2;
-  const top = placed.y - placed.height / 2;
-  const scaleX = placed.width / def.vw;
-  const scaleY = placed.height / def.vh;
+  const rotation = normalizeSymbolRotation(placed.rotation);
+  const quarterTurn = rotation === 90 || rotation === 270;
+  const drawW = quarterTurn ? placed.height : placed.width;
+  const drawH = quarterTurn ? placed.width : placed.height;
+  const scaleX = drawW / def.vw;
+  const scaleY = drawH / def.vh;
   // Keep stroke thickness crisp and balanced when resizing symbols
   const avgScale = (scaleX + scaleY) * 0.5;
   const strokeW = Math.max(1.8, Math.min(4.5, 2.2 * Math.sqrt(Math.max(0.3, avgScale))));
+  const primitives = getSymbolPrimitives(def, placed.markerOffset);
 
   ctx.save();
-  ctx.translate(left, top);
+  ctx.translate(placed.x, placed.y);
+  if (rotation !== 0) {
+    ctx.rotate((rotation * Math.PI) / 180);
+  }
+  ctx.translate(-drawW / 2, -drawH / 2);
   ctx.scale(scaleX, scaleY);
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
@@ -238,7 +334,7 @@ export function drawSymbolOnCanvas(ctx, placed) {
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  for (const p of def.primitives) {
+  for (const p of primitives) {
     switch (p.kind) {
       case 'line':
         ctx.beginPath();

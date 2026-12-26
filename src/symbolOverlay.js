@@ -1,5 +1,12 @@
 import { CANVAS_WIDTH, CANVAS_HEIGHT, MIN_SYMBOL_SIZE, MAX_SYMBOL_SIZE } from '../shared/boardLogic.js';
-import { SYMBOL_COLOR_CHOICES, DEFAULT_SYMBOL_COLOR } from '../shared/symbolsDef.js';
+import {
+  SYMBOL_COLOR_CHOICES,
+  DEFAULT_SYMBOL_COLOR,
+  SYMBOL_MAP,
+  clampMarkerOffset,
+  getSymbolMarkerGeometry,
+  normalizeSymbolRotation,
+} from '../shared/symbolsDef.js';
 
 const HANDLES = [
   { id: 'nw', xPct: 0, yPct: 0, cursor: 'nwse-resize' },
@@ -27,15 +34,30 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
       id="symbol-box"
       class="absolute border-[1.5px] border-dashed border-sky-600 pointer-events-auto cursor-move touch-none select-none"
       style="box-sizing: border-box;"
+    ></div>
+    <!-- Floating color + rotate + delete bar: wraps and clamps strictly inside the viewport -->
+    <div
+      id="symbol-action-bar"
+      data-testid="symbol-action-bar"
+      hidden
+      class="pointer-events-auto fixed z-50 flex flex-wrap items-center justify-center gap-1 px-2 py-1.5 rounded-2xl bg-white/98 backdrop-blur-md border border-slate-200 shadow-lg shadow-slate-900/12 max-w-[calc(100vw-16px)]"
     >
-      <!-- Floating color + delete bar right above (or below) the selected symbol -->
-      <div
-        id="symbol-action-bar"
-        class="pointer-events-auto absolute left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-1 rounded-xl bg-white border border-slate-200 shadow-lg shadow-slate-900/12 whitespace-nowrap z-20"
-        style="bottom: calc(100% + 14px);"
-      >
-        <div id="symbol-color-swatches" class="flex items-center gap-1"></div>
-        <span class="w-px h-4 bg-slate-200 mx-0.5" aria-hidden="true"></span>
+      <div id="symbol-color-swatches" class="flex flex-wrap items-center justify-center gap-1"></div>
+      <span class="w-px h-4 bg-slate-200 mx-0.5 hidden sm:block" aria-hidden="true"></span>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          id="btn-symbol-rotate"
+          data-testid="btn-symbol-rotate"
+          aria-label="Rotate symbol 90 degrees"
+          title="Rotate 90°"
+          class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-600 hover:text-sky-700 hover:bg-sky-50 transition-colors cursor-pointer"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+            <path d="M21 3v5h-5"/>
+          </svg>
+        </button>
         <button
           type="button"
           id="btn-symbol-delete"
@@ -56,6 +78,7 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
   const box = overlay.querySelector('#symbol-box');
   const actionBar = overlay.querySelector('#symbol-action-bar');
   const swatchesEl = overlay.querySelector('#symbol-color-swatches');
+  const rotateBtn = overlay.querySelector('#btn-symbol-rotate');
   const deleteBtn = overlay.querySelector('#btn-symbol-delete');
 
   // Create the 8 Publisher-style small square resize handles (compact visual, generous touch hit area)
@@ -72,6 +95,18 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     handle.style.cursor = h.cursor;
     box.appendChild(handle);
   }
+
+  // Minimal sleek slider knob for Connected dot / Jump over bump (shown only when selected symbol supports it)
+  const markerHandle = document.createElement('button');
+  markerHandle.type = 'button';
+  markerHandle.dataset.markerHandle = 'true';
+  markerHandle.hidden = true;
+  markerHandle.setAttribute('aria-label', 'Slide marker position');
+  markerHandle.title = 'Drag left or right to slide position';
+  markerHandle.className =
+    'absolute w-3.5 h-3.5 rounded-full bg-white border-[2px] border-sky-600 shadow-[0_1px_5px_rgba(2,132,199,0.35),0_0_0_2px_rgba(255,255,255,0.9)] touch-none p-0 z-10 cursor-ew-resize after:content-[\'\'] after:absolute after:-inset-2.5';
+  markerHandle.style.transform = 'translate(-50%, -50%)';
+  box.appendChild(markerHandle);
 
   let selectedId = null;
   let dragState = null;
@@ -107,15 +142,56 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     });
   }
 
+  function positionActionBar() {
+    if (!selectedId || overlay.hidden) {
+      actionBar.hidden = true;
+      return;
+    }
+    actionBar.hidden = false;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 8;
+    const gap = 12;
+    const boxRect = box.getBoundingClientRect();
+
+    // Wrap neatly into a compact 2-line pill near viewport edges on mobile so options stay close and never clip
+    const nearEdge = boxRect.left < 56 || vw - boxRect.right < 56;
+    const maxW =
+      vw < 640 && nearEdge
+        ? Math.min(vw - pad * 2, 192)
+        : Math.max(132, vw - pad * 2);
+    actionBar.style.maxWidth = `${Math.round(maxW)}px`;
+
+    const barW = actionBar.offsetWidth || Math.min(260, vw - pad * 2);
+    const barH = actionBar.offsetHeight || 42;
+
+    const centeredX = boxRect.left + boxRect.width / 2 - barW / 2;
+    const leftPx = Math.max(pad, Math.min(vw - barW - pad, centeredX));
+
+    let topPx = boxRect.top - barH - gap;
+    if (topPx < pad) {
+      topPx = boxRect.bottom + gap;
+    }
+    topPx = Math.max(pad, Math.min(vh - barH - pad, topPx));
+
+    actionBar.style.left = `${Math.round(leftPx)}px`;
+    actionBar.style.top = `${Math.round(topPx)}px`;
+    actionBar.style.right = 'auto';
+    actionBar.style.bottom = 'auto';
+    actionBar.style.transform = 'none';
+  }
+
   function sync() {
     if (!selectedId) {
       overlay.hidden = true;
+      actionBar.hidden = true;
       return;
     }
     const sym = getSymbol(selectedId);
     if (!sym) {
       selectedId = null;
       overlay.hidden = true;
+      actionBar.hidden = true;
       return;
     }
     overlay.hidden = false;
@@ -131,37 +207,63 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     box.style.width = `${widthPct}%`;
     box.style.height = `${heightPct}%`;
 
-    // Flip action bar below symbol if too close to top edge
-    if (topPct < 10) {
-      actionBar.style.bottom = 'auto';
-      actionBar.style.top = 'calc(100% + 14px)';
+    const def = SYMBOL_MAP.get(sym.symbolId);
+    const geo = def ? getSymbolMarkerGeometry(def, sym.markerOffset) : null;
+    if (geo && def) {
+      const rot = normalizeSymbolRotation(sym.rotation);
+      const u = geo.handleX / def.vw - 0.5;
+      const v = geo.handleY / def.vh - 0.5;
+      let rx = u;
+      let ry = v;
+      if (rot === 90) {
+        rx = -v;
+        ry = u;
+      } else if (rot === 180) {
+        rx = -u;
+        ry = -v;
+      } else if (rot === 270) {
+        rx = v;
+        ry = -u;
+      }
+      markerHandle.hidden = false;
+      markerHandle.setAttribute('aria-label', `Slide ${def.markerLabel || 'marker'} position`);
+      markerHandle.title =
+        rot === 90 || rot === 270
+          ? `Drag up or down to slide ${def.markerLabel || 'marker'}`
+          : `Drag left or right to slide ${def.markerLabel || 'marker'}`;
+      markerHandle.style.left = `${(0.5 + rx) * 100}%`;
+      markerHandle.style.top = `${(0.5 + ry) * 100}%`;
+      markerHandle.style.cursor = rot === 90 || rot === 270 ? 'ns-resize' : 'ew-resize';
     } else {
-      actionBar.style.top = 'auto';
-      actionBar.style.bottom = 'calc(100% + 14px)';
-    }
-
-    // Clamp action bar horizontally so it never clips off left or right screen edges on mobile
-    if (leftPct < 22) {
-      actionBar.style.left = '0';
-      actionBar.style.right = 'auto';
-      actionBar.style.transform = 'none';
-    } else if (leftPct + widthPct > 78) {
-      actionBar.style.left = 'auto';
-      actionBar.style.right = '0';
-      actionBar.style.transform = 'none';
-    } else {
-      actionBar.style.left = '50%';
-      actionBar.style.right = 'auto';
-      actionBar.style.transform = 'translateX(-50%)';
+      markerHandle.hidden = true;
     }
 
     renderSwatches(sym.color);
+    positionActionBar();
   }
 
   function select(id) {
     selectedId = id || null;
     sync();
   }
+
+  rotateBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+  rotateBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const sym = getSymbol(selectedId);
+    if (!sym) return;
+    const before = { ...sym };
+    const nextRotation = (normalizeSymbolRotation(sym.rotation) + 90) % 360;
+    const nextW = sym.height;
+    const nextH = sym.width;
+    const nextX = Math.max(nextW / 2, Math.min(CANVAS_WIDTH - nextW / 2, sym.x));
+    const nextY = Math.max(nextH / 2, Math.min(CANVAS_HEIGHT - nextH / 2, sym.y));
+    onCommitUpdate(
+      sym.id,
+      { x: nextX, y: nextY, width: nextW, height: nextH, rotation: nextRotation },
+      before
+    );
+  });
 
   deleteBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
   deleteBtn.addEventListener('click', (e) => {
@@ -170,6 +272,7 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     const id = selectedId;
     selectedId = null;
     overlay.hidden = true;
+    actionBar.hidden = true;
     onDelete(id);
   });
 
@@ -202,6 +305,11 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
 
   box.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    const markerBtn = e.target.closest('[data-marker-handle]');
+    if (markerBtn) {
+      beginDrag(e, 'marker');
+      return;
+    }
     const handleBtn = e.target.closest('[data-handle]');
     if (handleBtn) {
       beginDrag(e, 'resize', handleBtn.getAttribute('data-handle'));
@@ -221,7 +329,31 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     const b = dragState.before;
     dragState.changed = true;
 
-    if (dragState.mode === 'move') {
+    if (dragState.mode === 'marker') {
+      const def = SYMBOL_MAP.get(b.symbolId);
+      if (!def || !def.hasMovableMarker) return;
+      const rot = normalizeSymbolRotation(b.rotation);
+      let rawOffset = 0.5;
+      if (rot === 90) {
+        const wireStartY = b.y - b.height / 2 + (4 / def.vw) * b.height;
+        const wireSpanY = Math.max(1, ((def.vw - 8) / def.vw) * b.height);
+        rawOffset = (pt.y - wireStartY) / wireSpanY;
+      } else if (rot === 180) {
+        const wireRightX = b.x + b.width / 2 - (4 / def.vw) * b.width;
+        const wireSpanX = Math.max(1, ((def.vw - 8) / def.vw) * b.width);
+        rawOffset = (wireRightX - pt.x) / wireSpanX;
+      } else if (rot === 270) {
+        const wireBottomY = b.y + b.height / 2 - (4 / def.vw) * b.height;
+        const wireSpanY = Math.max(1, ((def.vw - 8) / def.vw) * b.height);
+        rawOffset = (wireBottomY - pt.y) / wireSpanY;
+      } else {
+        const wireStartX = b.x - b.width / 2 + (4 / def.vw) * b.width;
+        const wireSpanX = Math.max(1, ((def.vw - 8) / def.vw) * b.width);
+        rawOffset = (pt.x - wireStartX) / wireSpanX;
+      }
+      const nextOffset = clampMarkerOffset(def, rawOffset);
+      onLiveUpdate(b.id, { markerOffset: nextOffset });
+    } else if (dragState.mode === 'move') {
       const nextX = Math.max(b.width / 2, Math.min(CANVAS_WIDTH - b.width / 2, b.x + dx));
       const nextY = Math.max(b.height / 2, Math.min(CANVAS_HEIGHT - b.height / 2, b.y + dy));
       onLiveUpdate(b.id, { x: nextX, y: nextY });
@@ -259,11 +391,15 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
     }
     const sym = getSymbol(dragState.before.id);
     if (dragState.changed && sym) {
-      onCommitUpdate(
-        sym.id,
-        { x: sym.x, y: sym.y, width: sym.width, height: sym.height },
-        dragState.before
-      );
+      if (dragState.mode === 'marker') {
+        onCommitUpdate(sym.id, { markerOffset: sym.markerOffset }, dragState.before);
+      } else {
+        onCommitUpdate(
+          sym.id,
+          { x: sym.x, y: sym.y, width: sym.width, height: sym.height },
+          dragState.before
+        );
+      }
     }
     dragState = null;
   }

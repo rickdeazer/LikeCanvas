@@ -10,6 +10,8 @@ import {
   startStroke,
   appendPoints,
   endStroke,
+  updateStrokeStyle,
+  deleteStroke,
   undoAction,
   redoAction,
   formatDrawingBanner,
@@ -17,6 +19,7 @@ import {
   clampZoom,
   zoomToPercent,
   percentToZoom,
+  computeJoystickVector,
   formatScreenshotFilename,
   USERNAME_TTL_MS,
   serializeSavedUser,
@@ -26,7 +29,10 @@ import {
   updateSymbol,
   deleteSymbol,
   hitTestSymbol,
+  clearBoard,
+  hasBoardContent,
 } from './boardLogic.js';
+import { SYMBOL_MAP, getSymbolPrimitives, getSymbolMarkerGeometry, normalizeSymbolRotation } from './symbolsDef.js';
 
 test('normalizeName trims whitespace and rejects empty strings', () => {
   assert.deepEqual(normalizeName(''), { ok: false, error: 'Please enter your name.' });
@@ -221,3 +227,164 @@ test('placed symbols default to cyan+blue, hit-test cleanly, and participate in 
   undoAction(board);
   assert.equal(board.symbols.length, 1);
 });
+
+test('computeJoystickVector applies dead zone, clamps to rim, and normalizes diagonals', () => {
+  assert.deepEqual(computeJoystickVector(1, 1, 26, 3), { knobX: 0, knobY: 0, nx: 0, ny: 0 });
+  const right = computeJoystickVector(100, 0, 26, 3);
+  assert.equal(right.knobX, 26);
+  assert.equal(right.knobY, 0);
+  assert.equal(right.nx, 1);
+  assert.equal(right.ny, 0);
+
+  const diag = computeJoystickVector(40, 40, 26, 3);
+  assert.ok(Math.abs(Math.hypot(diag.knobX, diag.knobY) - 26) < 0.2);
+  assert.ok(diag.nx > 0.65 && diag.ny > 0.65);
+  assert.ok(Math.abs(Math.hypot(diag.nx, diag.ny) - 1) < 0.01);
+});
+
+test('updateStrokeStyle and deleteStroke participate in shared undo/redo', () => {
+  const board = createBoardState();
+  startStroke(board, {
+    id: 'st-1',
+    tool: 'pen',
+    color: '#111827',
+    size: 6,
+    points: [{ x: 100, y: 100 }, { x: 200, y: 120 }, { x: 300, y: 300 }],
+  });
+  endStroke(board, 'st-1');
+
+  const updated = updateStrokeStyle(
+    board,
+    'st-1',
+    { color: '#DC2626', points: [{ x: 100, y: 100 }, { x: 300, y: 300 }], sharp: true },
+    true
+  );
+  assert.ok(updated);
+  assert.equal(updated.color, '#DC2626');
+  assert.equal(updated.sharp, true);
+  assert.equal(updated.points.length, 2);
+
+  undoAction(board);
+  assert.equal(board.history[0].color, '#111827');
+  assert.equal(board.history[0].points.length, 3);
+
+  redoAction(board);
+  assert.equal(board.history[0].color, '#DC2626');
+  assert.equal(board.history[0].points.length, 2);
+
+  const removed = deleteStroke(board, 'st-1', true);
+  assert.ok(removed);
+  assert.equal(board.history.filter((i) => !i.opType).length, 0);
+
+  undoAction(board);
+  assert.equal(board.history.filter((i) => !i.opType).length, 1);
+  assert.equal(board.history[0].id, 'st-1');
+
+  redoAction(board);
+  assert.equal(board.history.filter((i) => !i.opType).length, 0);
+});
+
+test('clearBoard wipes strokes and symbols and undo/redo restores everything cleanly', () => {
+  const board = createBoardState();
+  assert.equal(hasBoardContent(board), false);
+  assert.equal(clearBoard(board, true), null);
+
+  startStroke(board, {
+    id: 'st-clear-1',
+    tool: 'pen',
+    color: '#2563EB',
+    size: 4,
+    points: [{ x: 10, y: 20 }, { x: 150, y: 80 }],
+  });
+  endStroke(board, 'st-clear-1');
+  const sym = validateSymbolPayload({ id: 'sym-clear-1', symbolId: 'connected', x: 400, y: 300 }, 'Maya', 'u1');
+  addSymbol(board, sym, true);
+  assert.equal(hasBoardContent(board), true);
+
+  const cleared = clearBoard(board, true);
+  assert.ok(cleared);
+  assert.equal(cleared.opType, 'board:clear');
+  assert.equal(board.symbols.length, 0);
+  assert.equal(board.history.filter((i) => !i.opType).length, 0);
+  assert.equal(hasBoardContent(board), false);
+
+  // Undo restores both stroke and symbol intact
+  undoAction(board);
+  assert.equal(board.symbols.length, 1);
+  assert.equal(board.symbols[0].id, 'sym-clear-1');
+  assert.equal(board.history.filter((i) => !i.opType).length, 1);
+  assert.equal(hasBoardContent(board), true);
+
+  // Redo clears again
+  redoAction(board);
+  assert.equal(board.symbols.length, 0);
+  assert.equal(board.history.filter((i) => !i.opType).length, 0);
+  assert.equal(hasBoardContent(board), false);
+});
+
+test('connected and jump over symbols have horizontal wires only with movable markerOffset', () => {
+  const connected = SYMBOL_MAP.get('connected');
+  const bridge = SYMBOL_MAP.get('bridge');
+  assert.ok(connected && bridge);
+
+  const connLines = getSymbolPrimitives(connected, 0.5).filter((p: any) => p.kind === 'line');
+  assert.equal(connLines.length, 1);
+  assert.equal(connLines[0].y1, connLines[0].y2);
+
+  const bridgeLines = getSymbolPrimitives(bridge, 0.5).filter((p: any) => p.kind === 'line');
+  assert.equal(bridgeLines.length, 2);
+  assert.ok(bridgeLines.every((l: any) => l.y1 === l.y2));
+
+  const leftGeo = getSymbolMarkerGeometry(bridge, 0.01);
+  const rightGeo = getSymbolMarkerGeometry(bridge, 0.99);
+  assert.ok(leftGeo && rightGeo && leftGeo.markerX < rightGeo.markerX);
+
+  const board = createBoardState();
+  const sym = validateSymbolPayload({ id: 'sym-mv', symbolId: 'bridge', x: 500, y: 300 }, 'Sam', 'u2');
+  assert.equal(sym.markerOffset, 0.5);
+  addSymbol(board, sym, true);
+
+  const before = { ...sym };
+  const slid = updateSymbol(board, 'sym-mv', { markerOffset: 0.78 }, true, before);
+  assert.equal(slid.markerOffset, 0.78);
+  assert.equal(slid.x, 500);
+
+  undoAction(board);
+  assert.equal(board.symbols[0].markerOffset, 0.5);
+  redoAction(board);
+  assert.equal(board.symbols[0].markerOffset, 0.78);
+});
+
+test('symbol rotation snaps to 90-degree increments and participates in shared undo/redo', () => {
+  assert.equal(normalizeSymbolRotation(undefined), 0);
+  assert.equal(normalizeSymbolRotation(90), 90);
+  assert.equal(normalizeSymbolRotation(360), 0);
+  assert.equal(normalizeSymbolRotation(-90), 270);
+  assert.equal(normalizeSymbolRotation(182), 180);
+
+  const board = createBoardState();
+  const sym = validateSymbolPayload({ id: 'sym-rot-1', symbolId: 'resistor', x: 400, y: 300 }, 'Maya', 'u1');
+  assert.equal(sym.rotation, 0);
+  addSymbol(board, sym, true);
+
+  const before = { ...sym };
+  const rotated = updateSymbol(
+    board,
+    'sym-rot-1',
+    { width: sym.height, height: sym.width, rotation: 90 },
+    true,
+    before
+  );
+  assert.equal(rotated.rotation, 90);
+  assert.equal(rotated.width, 60);
+  assert.equal(rotated.height, 120);
+
+  undoAction(board);
+  assert.equal(board.symbols[0].rotation, 0);
+  assert.equal(board.symbols[0].width, 120);
+  assert.equal(board.symbols[0].height, 60);
+
+  redoAction(board);
+  assert.equal(board.symbols[0].rotation, 90);
+});
+

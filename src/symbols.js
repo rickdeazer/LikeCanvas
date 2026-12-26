@@ -44,8 +44,14 @@ export function createSymbolsPanel(panelEl, toggleBtnEl, backdropEl, { onSelectS
     <div class="symbols-panel-body flex-1 min-h-0 min-w-0 overflow-auto px-2 py-1.5 lg:p-2.5">
       <div id="symbols-list" class="symbols-list flex lg:grid lg:grid-cols-2 gap-1.5 lg:gap-2"></div>
     </div>
+    <div id="symbols-scrollbar-track" class="symbols-scrollbar-track" aria-hidden="true" hidden>
+      <div id="symbols-scrollbar-thumb" class="symbols-scrollbar-thumb"></div>
+    </div>
   `;
 
+  const bodyEl = panelEl.querySelector('.symbols-panel-body');
+  const scrollTrackEl = panelEl.querySelector('#symbols-scrollbar-track');
+  const scrollThumbEl = panelEl.querySelector('#symbols-scrollbar-thumb');
   const listEl = panelEl.querySelector('#symbols-list');
   for (const sym of CUSTOM_SYMBOLS) {
     const item = document.createElement('button');
@@ -55,13 +61,13 @@ export function createSymbolsPanel(panelEl, toggleBtnEl, backdropEl, { onSelectS
     item.setAttribute('aria-label', `Add ${sym.label}`);
     item.title = `Tap or drag ${sym.label}`;
     item.className =
-      'shrink-0 w-[68px] h-[60px] lg:w-auto lg:h-[82px] rounded-xl bg-white border border-slate-200 hover:border-sky-500 hover:bg-sky-50/40 active:scale-[0.97] flex flex-col items-center justify-center gap-0.5 lg:gap-1 px-1.5 py-1 cursor-grab active:cursor-grabbing transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-600';
+      'symbol-tile shrink-0 w-[68px] h-[60px] lg:w-auto lg:h-[82px] rounded-xl bg-white border border-slate-200 hover:border-sky-500 hover:bg-sky-50/40 active:scale-[0.97] flex flex-col items-center justify-center gap-0.5 lg:gap-1 px-1.5 py-1 cursor-grab active:cursor-grabbing transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-600';
 
     item.innerHTML = `
       <span class="w-full flex-1 min-h-0 flex items-center justify-center px-0.5">
         ${renderSymbolSvg(sym, DEFAULT_SYMBOL_COLOR, 2.5)}
       </span>
-      <span class="text-[10px] font-medium text-slate-700 leading-none truncate max-w-full whitespace-nowrap pb-0.5">${sym.label}</span>
+      <span class="symbol-tile-label text-[10px] font-medium text-slate-700 leading-none truncate max-w-full whitespace-nowrap pb-0.5">${sym.label}</span>
     `;
 
     item.addEventListener('dragstart', (e) => {
@@ -81,6 +87,38 @@ export function createSymbolsPanel(panelEl, toggleBtnEl, backdropEl, { onSelectS
     listEl.appendChild(item);
   }
 
+  function syncScrollbarIndicator() {
+    if (!bodyEl || !scrollTrackEl || !scrollThumbEl) return;
+    const isHorizontal = bodyEl.scrollWidth > bodyEl.clientWidth + 2;
+    const isVertical = bodyEl.scrollHeight > bodyEl.clientHeight + 2;
+    if (!isHorizontal && !isVertical) {
+      scrollTrackEl.hidden = true;
+      return;
+    }
+    scrollTrackEl.hidden = false;
+    if (isHorizontal) {
+      scrollTrackEl.dataset.axis = 'x';
+      const trackW = scrollTrackEl.clientWidth;
+      const thumbW = 36;
+      const maxScroll = Math.max(1, bodyEl.scrollWidth - bodyEl.clientWidth);
+      const ratio = Math.max(0, Math.min(1, bodyEl.scrollLeft / maxScroll));
+      const travel = Math.max(0, trackW - thumbW);
+      scrollThumbEl.style.transform = `translate3d(${Math.round(ratio * travel)}px, 0, 0)`;
+    } else {
+      scrollTrackEl.dataset.axis = 'y';
+      const trackH = scrollTrackEl.clientHeight;
+      const thumbH = 36;
+      const maxScroll = Math.max(1, bodyEl.scrollHeight - bodyEl.clientHeight);
+      const ratio = Math.max(0, Math.min(1, bodyEl.scrollTop / maxScroll));
+      const travel = Math.max(0, trackH - thumbH);
+      scrollThumbEl.style.transform = `translate3d(0, ${Math.round(ratio * travel)}px, 0)`;
+    }
+  }
+
+  bodyEl.addEventListener('scroll', syncScrollbarIndicator, { passive: true });
+  window.addEventListener('resize', syncScrollbarIndicator, { passive: true });
+  requestAnimationFrame(syncScrollbarIndicator);
+
   const closeBtn = panelEl.querySelector('#btn-symbols-close');
 
   function setDrawerOpen(open) {
@@ -91,6 +129,9 @@ export function createSymbolsPanel(panelEl, toggleBtnEl, backdropEl, { onSelectS
     }
     if (backdropEl) {
       backdropEl.dataset.open = String(drawerOpen);
+    }
+    if (drawerOpen) {
+      requestAnimationFrame(syncScrollbarIndicator);
     }
   }
 
@@ -116,8 +157,10 @@ export function createSymbolsPanel(panelEl, toggleBtnEl, backdropEl, { onSelectS
 
   return {
     setDrawerOpen,
+    syncScrollbar: syncScrollbarIndicator,
     destroy() {
       document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', syncScrollbarIndicator);
     },
   };
 }

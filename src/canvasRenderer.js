@@ -1,5 +1,6 @@
 import { CANVAS_WIDTH, CANVAS_HEIGHT, GRID_SPACING } from '../shared/boardLogic.js';
 import { drawSymbolOnCanvas } from '../shared/symbolsDef.js';
+import { getEditableVertices } from '../shared/shapeSnap.js';
 
 /**
  * Draw a smooth stroke onto a 2D context using quadratic Bézier midpoints.
@@ -63,39 +64,66 @@ function renderStrokePath(ctx, stroke) {
   ctx.restore();
 }
 
+function isDarkHex(hex) {
+  if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return false;
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance < 0.45;
+}
+
 /**
- * Draw a soft, non-rigid grid background (delicate dotted lines & gentle intersection marks)
- * so drawing ink stays crisp and highly visible on every screen.
+ * Draw the canvas background and optional grid (plain, continuous lines, or soft dotted).
+ * Automatically adapts grid ink contrast for light, dark, or custom-colored canvas backgrounds.
  */
-function renderSoftGrid(ctx) {
+function renderGridBackground(ctx, { gridStyle = 'dotted', canvasBg = '#FFFFFF' } = {}) {
   ctx.save();
-  ctx.fillStyle = '#FFFFFF';
+  const bg = typeof canvasBg === 'string' && /^#[0-9a-fA-F]{6}$/.test(canvasBg) ? canvasBg : '#FFFFFF';
+  const dark = isDarkHex(bg);
+
+  ctx.fillStyle = bg;
   ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-  // Very gentle hairline dashed grid lines (non-rigid feel, clear visibility)
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
-  ctx.lineWidth = 1;
-  ctx.setLineDash([2, 6]);
+  if (gridStyle === 'lines') {
+    ctx.strokeStyle = dark ? 'rgba(226, 232, 240, 0.14)' : 'rgba(100, 116, 139, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = GRID_SPACING; x < CANVAS_WIDTH; x += GRID_SPACING) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, CANVAS_HEIGHT);
+    }
+    for (let y = GRID_SPACING; y < CANVAS_HEIGHT; y += GRID_SPACING) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(CANVAS_WIDTH, y + 0.5);
+    }
+    ctx.stroke();
+  } else if (gridStyle !== 'plain') {
+    // Soft dotted/dashed grid (default)
+    ctx.strokeStyle = dark ? 'rgba(226, 232, 240, 0.16)' : 'rgba(148, 163, 184, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 6]);
 
-  ctx.beginPath();
-  for (let x = GRID_SPACING; x < CANVAS_WIDTH; x += GRID_SPACING) {
-    ctx.moveTo(x + 0.5, 0);
-    ctx.lineTo(x + 0.5, CANVAS_HEIGHT);
-  }
-  for (let y = GRID_SPACING; y < CANVAS_HEIGHT; y += GRID_SPACING) {
-    ctx.moveTo(0, y + 0.5);
-    ctx.lineTo(CANVAS_WIDTH, y + 0.5);
-  }
-  ctx.stroke();
-  ctx.setLineDash([]);
+    ctx.beginPath();
+    for (let x = GRID_SPACING; x < CANVAS_WIDTH; x += GRID_SPACING) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, CANVAS_HEIGHT);
+    }
+    for (let y = GRID_SPACING; y < CANVAS_HEIGHT; y += GRID_SPACING) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(CANVAS_WIDTH, y + 0.5);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
 
-  // Subtle soft dots at major intersections (every 2 cells = 80px)
-  ctx.fillStyle = 'rgba(100, 116, 139, 0.34)';
-  for (let x = GRID_SPACING * 2; x < CANVAS_WIDTH; x += GRID_SPACING * 2) {
-    for (let y = GRID_SPACING * 2; y < CANVAS_HEIGHT; y += GRID_SPACING * 2) {
-      ctx.beginPath();
-      ctx.arc(x + 0.5, y + 0.5, 1.5, 0, Math.PI * 2);
-      ctx.fill();
+    // Subtle soft dots at major intersections (every 2 cells = 80px)
+    ctx.fillStyle = dark ? 'rgba(226, 232, 240, 0.26)' : 'rgba(100, 116, 139, 0.34)';
+    for (let x = GRID_SPACING * 2; x < CANVAS_WIDTH; x += GRID_SPACING * 2) {
+      for (let y = GRID_SPACING * 2; y < CANVAS_HEIGHT; y += GRID_SPACING * 2) {
+        ctx.beginPath();
+        ctx.arc(x + 0.5, y + 0.5, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
   ctx.restore();
@@ -165,12 +193,13 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     throw new Error('Could not initialize 2D canvas context.');
   }
 
-  // Offscreen canvas holding the non-rigid grid background
+  // Offscreen canvas holding the active grid / background style
   const gridLayer = document.createElement('canvas');
   gridLayer.width = CANVAS_WIDTH;
   gridLayer.height = CANVAS_HEIGHT;
   const gridCtx = gridLayer.getContext('2d');
-  renderSoftGrid(gridCtx);
+  let bgOptions = { gridStyle: 'dotted', canvasBg: '#FFFFFF' };
+  renderGridBackground(gridCtx, bgOptions);
 
   // Offscreen canvas holding cached committed ink strokes (transparent background so eraser leaves grid intact!)
   const committedInk = document.createElement('canvas');
@@ -195,6 +224,9 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   let currentActive = new Map();
   let currentSymbols = [];
   let highlightedStrokeId = null;
+  let hoveredStrokeId = null;
+  let selectedStrokeId = null;
+  let activeHandleIndex = -1;
 
   function rebuildCommittedInk() {
     committedCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -212,32 +244,104 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     }
   }
 
-  function renderHighlightedStrokeOutline(targetCtx) {
-    if (!highlightedStrokeId) return;
-    const stroke = currentHistory.find((item) => item && !item.opType && item.id === highlightedStrokeId);
+  function traceStrokeSegments(targetCtx, stroke) {
+    const pts = stroke.points;
+    if (!pts || pts.length === 0) return false;
+    targetCtx.beginPath();
+    targetCtx.moveTo(pts[0].x, pts[0].y);
+    if (pts.length === 1) {
+      targetCtx.arc(pts[0].x, pts[0].y, Math.max(1, (stroke.size || 4) / 2), 0, Math.PI * 2);
+      return true;
+    }
+    if (pts.length === 2 || stroke.sharp) {
+      for (let i = 1; i < pts.length; i++) {
+        targetCtx.lineTo(pts[i].x, pts[i].y);
+      }
+    } else {
+      for (let i = 1; i < pts.length - 1; i++) {
+        const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+        const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+        targetCtx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+      }
+      targetCtx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+    }
+    return true;
+  }
+
+  function renderHoveredStrokeGlow(targetCtx) {
+    if (!hoveredStrokeId || hoveredStrokeId === selectedStrokeId || hoveredStrokeId === highlightedStrokeId) {
+      return;
+    }
+    const stroke = currentHistory.find((item) => item && !item.opType && item.id === hoveredStrokeId);
     if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return;
 
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const p of stroke.points) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
-    const pad = Math.max(10, (stroke.size || 4) + 6);
     targetCtx.save();
-    targetCtx.strokeStyle = '#0284C7';
-    targetCtx.lineWidth = 1.8;
-    targetCtx.setLineDash([6, 4]);
-    targetCtx.fillStyle = 'rgba(2, 132, 199, 0.06)';
-    targetCtx.beginPath();
-    targetCtx.roundRect(minX - pad, minY - pad, maxX - minX + pad * 2, maxY - minY + pad * 2, 10);
-    targetCtx.fill();
-    targetCtx.stroke();
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+    targetCtx.strokeStyle = 'rgba(2, 132, 199, 0.28)';
+    targetCtx.lineWidth = (stroke.size || 4) + 8;
+    if (traceStrokeSegments(targetCtx, stroke)) {
+      targetCtx.stroke();
+    }
     targetCtx.restore();
+  }
+
+  function renderSelectedStrokeOverlay(targetCtx) {
+    const activeId = selectedStrokeId || highlightedStrokeId;
+    if (!activeId) return;
+    const stroke = currentHistory.find((item) => item && !item.opType && item.id === activeId);
+    if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return;
+
+    // 1. Soft cyan-blue halo hugging the exact stroke shape (never obscures empty space inside corners)
+    targetCtx.save();
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+    targetCtx.strokeStyle = 'rgba(2, 132, 199, 0.22)';
+    targetCtx.lineWidth = (stroke.size || 4) + 10;
+    if (traceStrokeSegments(targetCtx, stroke)) {
+      targetCtx.stroke();
+    }
+
+    // 2. Crisp thin dashed guide right along the segments
+    targetCtx.strokeStyle = '#0284C7';
+    targetCtx.lineWidth = 1.6;
+    targetCtx.setLineDash([5, 4]);
+    if (traceStrokeSegments(targetCtx, stroke)) {
+      targetCtx.stroke();
+    }
+    targetCtx.setLineDash([]);
+    targetCtx.restore();
+
+    // 3. Draw crisp interactive control handles at every end (circle) and corner (square)
+    if (selectedStrokeId && stroke.id === selectedStrokeId) {
+      const vertices = getEditableVertices(stroke);
+      for (let i = 0; i < vertices.length; i++) {
+        const v = vertices[i];
+        const isHot = v.index === activeHandleIndex;
+        targetCtx.save();
+        targetCtx.shadowColor = 'rgba(15, 23, 42, 0.24)';
+        targetCtx.shadowBlur = isHot ? 6 : 4;
+        targetCtx.shadowOffsetY = 1;
+        targetCtx.fillStyle = isHot ? '#0284C7' : '#FFFFFF';
+        targetCtx.strokeStyle = isHot ? '#FFFFFF' : '#0284C7';
+        targetCtx.lineWidth = 2.4;
+
+        if (v.kind === 'corner') {
+          const half = isHot ? 7 : 6;
+          targetCtx.beginPath();
+          targetCtx.roundRect(v.x - half, v.y - half, half * 2, half * 2, 2);
+          targetCtx.fill();
+          targetCtx.stroke();
+        } else {
+          const r = isHot ? 7.5 : 6.5;
+          targetCtx.beginPath();
+          targetCtx.arc(v.x, v.y, r, 0, Math.PI * 2);
+          targetCtx.fill();
+          targetCtx.stroke();
+        }
+        targetCtx.restore();
+      }
+    }
   }
 
   function renderFrame() {
@@ -260,6 +364,9 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
       }
     }
 
+    // 2b. Subtle hover glow directly under the stroke being hovered
+    renderHoveredStrokeGlow(ctx);
+
     if (currentActive.size === 0) {
       ctx.drawImage(committedInk, 0, 0);
     } else if (!hasActiveEraser) {
@@ -279,8 +386,8 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     // 3. Draw placed electronic symbols crisply on top of ink
     renderPlacedSymbols(ctx);
 
-    // 4. Draw subtle highlight frame around a line/shape while moving via long-press
-    renderHighlightedStrokeOutline(ctx);
+    // 4. Draw crisp selection outline and end/corner handles on the selected/moving line
+    renderSelectedStrokeOverlay(ctx);
 
     // 5. Draw live remote drawer cursor rings and name tags
     renderRemoteCursors(ctx, currentActive, getSelfId());
@@ -289,6 +396,28 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
 
   function setHighlightedStroke(id) {
     highlightedStrokeId = id || null;
+    scheduleRender();
+  }
+
+  function setHoveredStroke(id) {
+    const next = id || null;
+    if (hoveredStrokeId === next) return;
+    hoveredStrokeId = next;
+    scheduleRender();
+  }
+
+  function setSelectedStroke(id) {
+    const next = id || null;
+    if (selectedStrokeId === next) return;
+    selectedStrokeId = next;
+    activeHandleIndex = -1;
+    scheduleRender();
+  }
+
+  function setActiveHandleIndex(idx) {
+    const next = typeof idx === 'number' ? idx : -1;
+    if (activeHandleIndex === next) return;
+    activeHandleIndex = next;
     scheduleRender();
   }
 
@@ -391,13 +520,26 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     }
   }
 
+  function setBackgroundOptions(next = {}) {
+    bgOptions = {
+      gridStyle: next.gridStyle === 'plain' || next.gridStyle === 'lines' ? next.gridStyle : 'dotted',
+      canvasBg: typeof next.canvasBg === 'string' && /^#[0-9a-fA-F]{6}$/.test(next.canvasBg) ? next.canvasBg : '#FFFFFF',
+    };
+    renderGridBackground(gridCtx, bgOptions);
+    scheduleRender();
+  }
+
   // Paint initial empty grid right away
   scheduleRender();
 
   return {
     setState,
     setSymbols,
+    setBackgroundOptions,
     setHighlightedStroke,
+    setHoveredStroke,
+    setSelectedStroke,
+    setActiveHandleIndex,
     notifyActiveChanged,
     appendCommittedStroke,
     invalidateCommitted,

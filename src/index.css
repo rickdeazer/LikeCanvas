@@ -27,6 +27,52 @@ body {
   -webkit-user-select: none;
 }
 
+.canvas-viewport {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.canvas-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.canvas-stage-pad {
+  padding: 8px;
+}
+
+@media (min-width: 640px) {
+  .canvas-stage-pad {
+    padding: 16px;
+  }
+}
+
+/* Generous off-canvas margin in zoom mode so the joystick can pan past edges and corners */
+.canvas-viewport[data-zoomed="true"] .canvas-stage-pad {
+  padding: 96px 84px;
+}
+
+@media (min-width: 640px) {
+  .canvas-viewport[data-zoomed="true"] .canvas-stage-pad {
+    padding: 140px 160px;
+  }
+}
+
+.canvas-frame {
+  box-shadow:
+    0 0 0 3px rgba(30, 41, 59, 0.72),
+    0 6px 18px rgba(15, 23, 42, 0.055);
+}
+
+@media (min-width: 640px) {
+  .canvas-frame {
+    box-shadow:
+      0 0 0 4px rgba(30, 41, 59, 0.72),
+      0 8px 22px rgba(15, 23, 42, 0.06);
+  }
+}
+
 .drawing-popup {
   transition:
     opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -172,6 +218,7 @@ body {
 
 /* Mobile Portrait (default): symbols strip sits right above the canvas */
 .symbols-panel {
+  position: relative;
   order: 1;
   width: 100%;
   max-height: 112px;
@@ -303,6 +350,540 @@ body {
   }
 }
 
+/* Floating game-style pan joystick (visible only in zoom mode) */
+.pan-joystick {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 32;
+  width: 88px;
+  height: 88px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1.5px solid #cbd5e1;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+  transition: opacity 150ms ease, transform 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms ease;
+}
+
+.pan-joystick[hidden] {
+  display: none;
+}
+
+.pan-joystick[data-active="true"] {
+  cursor: grabbing;
+  border-color: #0284c7;
+  box-shadow: 0 8px 24px rgba(2, 132, 199, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.pan-joystick-arrows {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: #64748b;
+}
+
+.pan-joystick-knob {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  background: #111827;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.32);
+  pointer-events: none;
+  transform: translate(0px, 0px);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease;
+}
+
+.pan-joystick[data-active="true"] .pan-joystick-knob {
+  background: #0284c7;
+  transition: background-color 120ms ease;
+}
+
+@media (min-width: 640px) {
+  .pan-joystick {
+    right: 16px;
+    bottom: 16px;
+  }
+}
+
+/* Mobile phone: ultra-minimal, sleek translucent slider aesthetics */
+@media (max-width: 639px) {
+  .zoom-morph-btn {
+    min-height: 36px;
+    width: 72px;
+    border-radius: 9999px;
+    background-color: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+    font-size: 12.5px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+  }
+
+  .zoom-morph-btn[data-sliding="true"] {
+    width: min(192px, 56vw);
+    background-color: rgba(248, 250, 252, 0.96);
+    backdrop-filter: blur(10px);
+    border-color: rgba(15, 23, 42, 0.25);
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
+  }
+
+  .zoom-morph-fill {
+    background: linear-gradient(90deg, rgba(2, 132, 199, 0.08), rgba(15, 23, 42, 0.08));
+  }
+
+  .zoom-morph-track {
+    left: 14px;
+    right: 46px;
+    height: 2.5px;
+    background: rgba(148, 163, 184, 0.42);
+  }
+
+  .zoom-morph-track-fill {
+    background: #0f172a;
+  }
+
+  .zoom-morph-thumb {
+    width: 13px;
+    height: 13px;
+    border: 1.5px solid #ffffff;
+    box-shadow: 0 1px 5px rgba(15, 23, 42, 0.28);
+  }
+
+  .zoom-morph-readout {
+    right: 11px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #334155;
+  }
+
+  .pan-joystick {
+    width: 72px;
+    height: 72px;
+    background: rgba(255, 255, 255, 0.84);
+    border: 1px solid rgba(148, 163, 184, 0.4);
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.1);
+  }
+
+  .pan-joystick-knob {
+    width: 28px;
+    height: 28px;
+    border-width: 2px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+  }
+
+  #mobile-online-count {
+    transition: opacity 120ms ease;
+  }
+
+  footer:has(.zoom-morph-btn[data-sliding="true"]) #mobile-online-count {
+    opacity: 0;
+  }
+}
+
+/* Sparse horizontal coordinate ruler pinned to top of canvas area */
+.canvas-ruler {
+  position: relative;
+  width: 100%;
+  height: 20px;
+  flex-shrink: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: rgba(248, 250, 252, 0.92);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+  z-index: 10;
+}
+
+.canvas-ruler-track {
+  position: relative;
+  height: 100%;
+  will-change: transform, width;
+}
+
+.canvas-ruler-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding-bottom: 2px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.canvas-ruler-mark::after {
+  content: '';
+  display: block;
+  width: 1px;
+  height: 4px;
+  margin-top: 1px;
+  background: rgba(100, 116, 139, 0.55);
+}
+
+.canvas-ruler-mark[data-edge="start"] {
+  transform: translateX(0);
+  align-items: flex-start;
+}
+
+.canvas-ruler-mark[data-edge="end"] {
+  transform: translateX(-100%);
+  align-items: flex-end;
+}
+
+/* Symbols panel: hide native scrollbars & arrow pointers; show tiny fixed-size pill indicator */
+.symbols-panel-body {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.symbols-panel-body::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.symbols-panel-body::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.symbols-scrollbar-track {
+  position: absolute;
+  pointer-events: none;
+  z-index: 20;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.symbols-scrollbar-track[hidden] {
+  display: none;
+}
+
+.symbols-scrollbar-track[data-axis="x"] {
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  height: 3px;
+}
+
+.symbols-scrollbar-track[data-axis="y"] {
+  top: 46px;
+  bottom: 8px;
+  right: 3px;
+  width: 3px;
+}
+
+.symbols-scrollbar-thumb {
+  border-radius: 9999px;
+  background: rgba(100, 116, 139, 0.5);
+  will-change: transform;
+}
+
+.symbols-scrollbar-track[data-axis="x"] .symbols-scrollbar-thumb {
+  width: 36px;
+  height: 3px;
+}
+
+.symbols-scrollbar-track[data-axis="y"] .symbols-scrollbar-thumb {
+  width: 3px;
+  height: 36px;
+}
+
+/* Grid & Theme (#) footer button + popover */
+.grid-menu-btn {
+  min-height: 40px;
+  min-width: 40px;
+  padding: 0 10px;
+  border-radius: 12px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+  color: #1e293b;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.grid-menu-btn:hover {
+  background-color: #f8fafc;
+}
+
+.grid-menu-btn[aria-expanded="true"] {
+  background-color: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+@media (max-width: 639px) {
+  .grid-menu-btn {
+    min-height: 36px;
+    min-width: 36px;
+    padding: 0 8px;
+    border-radius: 9999px;
+    background-color: rgba(255, 255, 255, 0.92);
+    border-color: rgba(148, 163, 184, 0.35);
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+    font-size: 15px;
+  }
+}
+
+.grid-theme-popover {
+  position: fixed;
+  z-index: 60;
+  width: 212px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(10px);
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  padding: 6px;
+  color: #0f172a;
+}
+
+.grid-theme-popover[hidden] {
+  display: none;
+}
+
+.grid-theme-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #1e293b;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.grid-theme-item:hover {
+  background-color: #f1f5f9;
+}
+
+.grid-theme-item[data-active="true"] {
+  background-color: #e0f2fe;
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.grid-theme-color-row {
+  position: relative;
+}
+
+.grid-theme-color-input {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.grid-theme-color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.grid-theme-color-input::-webkit-color-swatch {
+  border: none;
+  border-radius: 9999px;
+}
+
+/* App theme: Dark */
+html[data-app-theme="dark"],
+html[data-app-theme="dark"] body {
+  background-color: #0b1120;
+  color: #f1f5f9;
+}
+
+html[data-app-theme="dark"] header,
+html[data-app-theme="dark"] footer,
+html[data-app-theme="dark"] .symbols-panel {
+  background-color: rgba(15, 23, 42, 0.96);
+  border-color: #1e293b;
+  color: #f1f5f9;
+}
+
+html[data-app-theme="dark"] .symbols-panel-header {
+  border-color: #1e293b;
+}
+
+html[data-app-theme="dark"] .symbols-panel-header h2,
+html[data-app-theme="dark"] .symbols-panel-header div,
+html[data-app-theme="dark"] header span,
+html[data-app-theme="dark"] header button:not(#btn-pens):not(#btn-eraser) {
+  color: #e2e8f0;
+}
+
+html[data-app-theme="dark"] header #btn-colors,
+html[data-app-theme="dark"] header #btn-pens.bg-white,
+html[data-app-theme="dark"] header #btn-eraser.bg-white,
+html[data-app-theme="dark"] #btn-screenshot,
+html[data-app-theme="dark"] .zoom-morph-btn,
+html[data-app-theme="dark"] .grid-menu-btn,
+html[data-app-theme="dark"] .symbol-tile,
+html[data-app-theme="dark"] .symbols-toggle-btn {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #f1f5f9;
+}
+
+html[data-app-theme="dark"] header #btn-pens.bg-slate-900,
+html[data-app-theme="dark"] header #btn-eraser.bg-slate-900 {
+  background-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-app-theme="dark"] .grid-theme-popover .border-t {
+  border-color: #334155;
+}
+
+html[data-app-theme="dark"] .symbol-tile-label {
+  color: #cbd5e1;
+}
+
+html[data-app-theme="dark"] #workspace-shell {
+  background-color: #0b1120;
+}
+
+html[data-app-theme="dark"] .canvas-frame {
+  box-shadow:
+    0 0 0 3px rgba(148, 163, 184, 0.55),
+    0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+html[data-app-theme="dark"] .canvas-ruler {
+  background: rgba(15, 23, 42, 0.92);
+  border-color: rgba(51, 65, 85, 0.7);
+}
+
+html[data-app-theme="dark"] .canvas-ruler-mark {
+  color: #94a3b8;
+}
+
+html[data-app-theme="dark"] .canvas-ruler-mark::after {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+html[data-app-theme="dark"] .grid-theme-popover,
+html[data-app-theme="dark"] #line-context-menu,
+html[data-app-theme="dark"] .popover-panel {
+  background-color: rgba(15, 23, 42, 0.98);
+  border-color: #334155;
+  color: #f1f5f9;
+}
+
+html[data-app-theme="dark"] .grid-theme-item {
+  color: #e2e8f0;
+}
+
+html[data-app-theme="dark"] .grid-theme-item:hover {
+  background-color: #1e293b;
+}
+
+html[data-app-theme="dark"] .grid-theme-item[data-active="true"] {
+  background-color: rgba(2, 132, 199, 0.25);
+  color: #7dd3fc;
+}
+
+html[data-app-theme="dark"] .symbols-scrollbar-track {
+  background: rgba(148, 163, 184, 0.14);
+}
+
+html[data-app-theme="dark"] .symbols-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+html[data-app-theme="dark"] footer p,
+html[data-app-theme="dark"] #online-count,
+html[data-app-theme="dark"] #mobile-online-count {
+  color: #94a3b8;
+}
+
+html[data-app-theme="dark"] .pan-joystick {
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(100, 116, 139, 0.6);
+}
+
+html[data-app-theme="dark"] .pan-joystick-arrows {
+  color: #94a3b8;
+}
+
+/* App theme: Custom Color (CSS vars populated dynamically in JS) */
+html[data-app-theme="color"],
+html[data-app-theme="color"] body,
+html[data-app-theme="color"] #workspace-shell {
+  background-color: var(--app-bg, #e2e8f0);
+  color: var(--app-text, #0f172a);
+}
+
+html[data-app-theme="color"] header,
+html[data-app-theme="color"] footer,
+html[data-app-theme="color"] .symbols-panel,
+html[data-app-theme="color"] .canvas-ruler {
+  background-color: var(--app-surface, rgba(255, 255, 255, 0.94));
+  border-color: var(--app-border, rgba(15, 23, 42, 0.14));
+  color: var(--app-text, #0f172a);
+}
+
+html[data-app-theme="color"] .symbols-panel-header {
+  border-color: var(--app-border, rgba(15, 23, 42, 0.14));
+}
+
+html[data-app-theme="color"] .symbols-panel-header h2,
+html[data-app-theme="color"] .symbols-panel-header div,
+html[data-app-theme="color"] header span,
+html[data-app-theme="color"] footer p,
+html[data-app-theme="color"] #online-count,
+html[data-app-theme="color"] #mobile-online-count,
+html[data-app-theme="color"] .canvas-ruler-mark,
+html[data-app-theme="color"] .symbol-tile-label {
+  color: var(--app-text, #0f172a);
+}
+
+html[data-app-theme="color"] .canvas-ruler-mark::after {
+  background: var(--app-border, rgba(15, 23, 42, 0.3));
+}
+
+html[data-app-theme="color"] .symbol-tile,
+html[data-app-theme="color"] #btn-screenshot,
+html[data-app-theme="color"] .zoom-morph-btn,
+html[data-app-theme="color"] .grid-menu-btn,
+html[data-app-theme="color"] header #btn-colors,
+html[data-app-theme="color"] .symbols-toggle-btn {
+  background-color: var(--app-card, rgba(255, 255, 255, 0.85));
+  border-color: var(--app-border, rgba(15, 23, 42, 0.18));
+  color: var(--app-text, #0f172a);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .drawing-popup,
   .popover-panel,
@@ -312,7 +893,11 @@ body {
   .zoom-morph-readout,
   .zoom-morph-label,
   .symbols-panel,
-  .symbols-backdrop {
+  .symbols-backdrop,
+  .pan-joystick,
+  .pan-joystick-knob,
+  .grid-menu-btn,
+  .grid-theme-item {
     transition: none;
   }
 }

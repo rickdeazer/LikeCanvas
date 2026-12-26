@@ -6,6 +6,7 @@ import {
   MAX_ZOOM,
   USERNAME_STORAGE_KEY,
   PEN_PRESETS,
+  ALL_COLORS,
   ERASER_SIZE,
   createBoardState,
   startStroke,
@@ -13,6 +14,8 @@ import {
   discardActiveStroke,
   endStroke,
   moveStrokePoints,
+  updateStrokeStyle,
+  deleteStroke,
   addSymbol,
   updateSymbol,
   deleteSymbol,
@@ -20,14 +23,26 @@ import {
   validateSymbolPayload,
   undoAction,
   redoAction,
+  clearBoard,
+  hasBoardContent,
   formatDrawingBanner,
   clampZoom,
   zoomToPercent,
+  computeJoystickVector,
   formatScreenshotFilename,
   serializeSavedUser,
   parseSavedUser,
 } from '../shared/boardLogic.js';
-import { beautifyStrokePoints, hitTestStroke, getStrokeBounds } from '../shared/shapeSnap.js';
+import {
+  beautifyStrokePoints,
+  hitTestStroke,
+  hitTestStrokeExact,
+  hitTestStrokeHandle,
+  applyVertexDrag,
+  straightenStrokeEndToEnd,
+  makeStrokeRightAngled,
+  getStrokeBounds,
+} from '../shared/shapeSnap.js';
 import { DEFAULT_SYMBOL_COLOR } from '../shared/symbolsDef.js';
 import { createCanvasRenderer } from './canvasRenderer.js';
 import { createToolbar } from './toolbar.js';
@@ -75,21 +90,27 @@ appRoot.innerHTML = `
         Reconnecting to board…
       </div>
 
+      <!-- Sparse horizontal coordinate ruler pinned at top so joystick navigation shows current position -->
+      <div id="canvas-ruler" data-testid="canvas-ruler" class="canvas-ruler" aria-hidden="true">
+        <div id="canvas-ruler-track" class="canvas-ruler-track"></div>
+      </div>
+
       <!-- Scrollable viewport so zoomed-in canvas can pan smoothly to any detail -->
       <div
         id="canvas-viewport"
-        class="flex-1 min-h-0 w-full overflow-auto flex"
+        data-zoomed="false"
+        class="canvas-viewport flex-1 min-h-0 w-full overflow-auto flex"
       >
-        <div class="m-auto shrink-0 p-2 sm:p-4">
+        <div id="canvas-stage-pad" class="canvas-stage-pad m-auto shrink-0">
           <!-- Shared fixed-proportion canvas container (3:2 ratio, identical coordinate space for everyone) -->
           <div
             id="canvas-frame"
-            class="relative bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.06),0_10px_30px_rgba(15,23,42,0.04)]"
+            class="canvas-frame relative bg-white rounded-lg"
           >
             <canvas
               id="board-canvas"
               data-testid="board-canvas"
-              class="canvas-surface block w-full h-full cursor-crosshair rounded-2xl"
+              class="canvas-surface block w-full h-full cursor-crosshair rounded-lg"
               aria-label="Collaborative drawing canvas"
             ></canvas>
             <div
@@ -101,6 +122,26 @@ appRoot.innerHTML = `
             ></div>
           </div>
         </div>
+      </div>
+
+      <!-- Game-style pan joystick: shown only in zoom mode so users can navigate freely without drawing -->
+      <div
+        id="pan-joystick"
+        data-testid="pan-joystick"
+        role="application"
+        aria-label="Pan canvas joystick"
+        title="Drag to move around the zoomed canvas"
+        data-active="false"
+        hidden
+        class="pan-joystick"
+      >
+        <svg class="pan-joystick-arrows" viewBox="0 0 88 88" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="40 13 44 9 48 13" />
+          <polyline points="40 75 44 79 48 75" />
+          <polyline points="13 40 9 44 13 48" />
+          <polyline points="75 40 79 44 75 48" />
+        </svg>
+        <div id="pan-joystick-knob" class="pan-joystick-knob" aria-hidden="true"></div>
       </div>
     </main>
   </div>
@@ -130,6 +171,18 @@ appRoot.innerHTML = `
         <span id="zoom-morph-readout" class="zoom-morph-readout" aria-hidden="true">100%</span>
       </button>
 
+      <!-- Grid & Theme (#) button directly next to Zoom -->
+      <button
+        type="button"
+        id="btn-grid-menu"
+        data-testid="btn-grid-menu"
+        aria-label="Grid and theme options"
+        aria-haspopup="true"
+        aria-expanded="false"
+        title="Grid style and theme"
+        class="grid-menu-btn shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1"
+      >#</button>
+
       <!-- Screenshot download button -->
       <button
         type="button"
@@ -155,6 +208,134 @@ appRoot.innerHTML = `
       Product of Relay Programming Company
     </p>
   </footer>
+
+  <!-- Right-click / long-press floating line options menu -->
+  <div
+    id="line-context-menu"
+    data-testid="line-context-menu"
+    role="menu"
+    aria-label="Line options"
+    hidden
+    class="fixed z-50 min-w-[216px] rounded-xl bg-white/98 backdrop-blur-md border border-slate-200 shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-2 text-sm text-slate-800"
+  >
+    <div class="px-1.5 pt-1 pb-2 border-b border-slate-100">
+      <p class="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2">Line color</p>
+      <div id="line-menu-colors" class="flex items-center gap-2"></div>
+    </div>
+    <div class="py-1 flex flex-col gap-0.5">
+      <button
+        type="button"
+        id="line-menu-right-angle"
+        role="menuitem"
+        class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[13px] font-medium text-slate-800 hover:bg-slate-100 active:bg-slate-200 cursor-pointer transition-colors"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 6 18 6 18 20" />
+          <path d="M13 6v5h5" opacity="0.55" />
+        </svg>
+        <span>Make right-angled</span>
+      </button>
+      <button
+        type="button"
+        id="line-menu-straight"
+        role="menuitem"
+        class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[13px] font-medium text-slate-800 hover:bg-slate-100 active:bg-slate-200 cursor-pointer transition-colors"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="18" x2="20" y2="6" />
+          <circle cx="4" cy="18" r="2" fill="currentColor" />
+          <circle cx="20" cy="6" r="2" fill="currentColor" />
+        </svg>
+        <span>Straight end to end</span>
+      </button>
+    </div>
+    <div class="pt-1 border-t border-slate-100">
+      <button
+        type="button"
+        id="line-menu-delete"
+        role="menuitem"
+        class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[13px] font-medium text-red-600 hover:bg-red-50 active:bg-red-100 cursor-pointer transition-colors"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 6 5 6 21 6" />
+          <path d="M19 6l-1 14H6L5 6" />
+          <path d="M10 11v6" />
+          <path d="M14 11v6" />
+          <path d="M9 6V4h6v2" />
+        </svg>
+        <span>Delete line</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Floating # Grid & Theme popover (Theme options stay nested inside the Theme button) -->
+  <div
+    id="grid-theme-popover"
+    data-testid="grid-theme-popover"
+    role="menu"
+    aria-label="Grid and theme menu"
+    hidden
+    class="grid-theme-popover"
+  >
+    <div id="grid-menu-main" class="flex flex-col gap-0.5">
+      <p class="px-2.5 pt-1 pb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">Grid</p>
+      <button type="button" class="grid-theme-item" data-grid-choice="plain" role="menuitemradio">
+        <span>Plain</span>
+        <span class="grid-check text-xs" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="grid-theme-item" data-grid-choice="lines" role="menuitemradio">
+        <span>Continuous lines</span>
+        <span class="grid-check text-xs" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="grid-theme-item" data-grid-choice="dotted" role="menuitemradio">
+        <span>Dotted</span>
+        <span class="grid-check text-xs" aria-hidden="true"></span>
+      </button>
+      <div class="my-1 border-t border-slate-200/70"></div>
+      <button type="button" id="btn-open-theme-menu" data-testid="btn-open-theme-menu" class="grid-theme-item" role="menuitem">
+        <span class="flex items-center gap-2">
+          <span id="theme-preview-dot" class="w-3 h-3 rounded-full border border-slate-300/80 shrink-0" aria-hidden="true"></span>
+          <span>Theme</span>
+        </span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+    </div>
+
+    <div id="grid-menu-themes" class="flex flex-col gap-0.5" hidden>
+      <button type="button" id="btn-back-grid-menu" class="grid-theme-item font-semibold" role="menuitem">
+        <span class="flex items-center gap-1.5">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          <span>Theme</span>
+        </span>
+      </button>
+      <div class="my-0.5 border-t border-slate-200/70"></div>
+      <button type="button" class="grid-theme-item" data-theme-choice="light" role="menuitem">
+        <span>Light</span>
+        <span class="theme-check text-xs" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="grid-theme-item" data-theme-choice="light-canvas" role="menuitem">
+        <span>Light canvas</span>
+        <span class="theme-check text-xs" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="grid-theme-item" data-theme-choice="dark" role="menuitem">
+        <span>Dark</span>
+        <span class="theme-check text-xs" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="grid-theme-item" data-theme-choice="dark-canvas" role="menuitem">
+        <span>Dark canvas</span>
+        <span class="theme-check text-xs" aria-hidden="true"></span>
+      </button>
+      <div class="my-0.5 border-t border-slate-200/70"></div>
+      <label class="grid-theme-item grid-theme-color-row" role="menuitem">
+        <span>Color</span>
+        <input type="color" id="input-theme-color" value="#e0f2fe" aria-label="Pick app and canvas color" class="grid-theme-color-input" />
+      </label>
+      <label class="grid-theme-item grid-theme-color-row" role="menuitem">
+        <span>Color canvas</span>
+        <input type="color" id="input-canvas-color" value="#fefce8" aria-label="Pick canvas color" class="grid-theme-color-input" />
+      </label>
+    </div>
+  </div>
 `;
 
 const toolbarSlot = document.getElementById('toolbar-slot');
@@ -170,6 +351,8 @@ const drawingPopupDot = document.getElementById('drawing-popup-dot');
 const drawingPopupText = document.getElementById('drawing-popup-text');
 const reconnectBanner = document.getElementById('reconnect-banner');
 const mobileOnlineCount = document.getElementById('mobile-online-count');
+const panJoystick = document.getElementById('pan-joystick');
+const panJoystickKnob = document.getElementById('pan-joystick-knob');
 const btnZoom = document.getElementById('btn-zoom');
 const zoomMorphFill = document.getElementById('zoom-morph-fill');
 const zoomMorphTrackFill = document.getElementById('zoom-morph-track-fill');
@@ -177,6 +360,22 @@ const zoomMorphThumb = document.getElementById('zoom-morph-thumb');
 const zoomMorphReadout = document.getElementById('zoom-morph-readout');
 const btnScreenshot = document.getElementById('btn-screenshot');
 const btnScreenshotLabel = document.getElementById('btn-screenshot-label');
+const canvasRulerTrack = document.getElementById('canvas-ruler-track');
+const canvasAreaEl = document.getElementById('canvas-area');
+const btnGridMenu = document.getElementById('btn-grid-menu');
+const gridThemePopover = document.getElementById('grid-theme-popover');
+const gridMenuMain = document.getElementById('grid-menu-main');
+const gridMenuThemes = document.getElementById('grid-menu-themes');
+const btnOpenThemeMenu = document.getElementById('btn-open-theme-menu');
+const btnBackGridMenu = document.getElementById('btn-back-grid-menu');
+const themePreviewDot = document.getElementById('theme-preview-dot');
+const inputThemeColor = document.getElementById('input-theme-color');
+const inputCanvasColor = document.getElementById('input-canvas-color');
+const lineContextMenu = document.getElementById('line-context-menu');
+const lineMenuColors = document.getElementById('line-menu-colors');
+const lineMenuRightAngle = document.getElementById('line-menu-right-angle');
+const lineMenuStraight = document.getElementById('line-menu-straight');
+const lineMenuDelete = document.getElementById('line-menu-delete');
 
 // Local client state
 const boardState = createBoardState();
@@ -199,12 +398,16 @@ let pendingSendPoints = [];
 let flushPointsRaf = 0;
 let popupHideTimer = 0;
 
-// Long-press stroke moving state (cancels immediately on movement >= 7px so drawing over lines always works)
+// Long-press stroke moving state (touch fallback) + PC hover/select/vertex editing state
 const LONG_PRESS_MS = 380;
 const LONG_PRESS_MOVE_TOL_PX = 7;
 let longPressTimer = 0;
 let longPressCandidate = null;
 let movingStroke = null;
+let draggingVertex = null;
+let selectedStrokeId = null;
+let hoveredStrokeId = null;
+let hoveredHandleIndex = -1;
 let moveSendRaf = 0;
 
 // High-contrast PC mouse cursor state
@@ -233,7 +436,16 @@ const toolbar = createToolbar(toolbarSlot, {
   },
   onSelectTool(tool) {
     activeTool = tool;
+    if (tool === 'eraser') {
+      selectedStrokeId = null;
+      hoveredStrokeId = null;
+      hoveredHandleIndex = -1;
+      renderer.setSelectedStroke(null);
+      renderer.setHoveredStroke(null);
+      renderer.setActiveHandleIndex(-1);
+    }
     updateCanvasCursor();
+    updateBodyState();
   },
   onUndo() {
     sendWs({ type: 'board:undo' });
@@ -241,15 +453,123 @@ const toolbar = createToolbar(toolbarSlot, {
   onRedo() {
     sendWs({ type: 'board:redo' });
   },
+  onClear() {
+    if (!hasBoardContent(boardState)) return;
+    if (flushPointsRaf) {
+      cancelAnimationFrame(flushPointsRaf);
+      flushPointsRaf = 0;
+    }
+    pendingSendPoints = [];
+    activeLocalStrokeId = null;
+    activePointerId = null;
+    closeLineContextMenu();
+    setSelectedStroke(null);
+    clearHoverState();
+    symbolOverlay.select(null);
+    clearBoard(boardState, true);
+    renderer.setState(boardState.history, boardState.activeStrokes, boardState.symbols);
+    renderer.invalidateCommitted();
+    symbolOverlay.sync();
+    sendWs({ type: 'board:clear' });
+    canUndo = boardState.history.length > 0;
+    canRedo = false;
+    updateCanvasCursor();
+    updateToolbarState();
+    updateDrawingPopup();
+    updateBodyState();
+  },
 });
 
 function getPenPreset() {
   return PEN_PRESETS.find((p) => p.id === activePenId) || PEN_PRESETS[1];
 }
 
+function getStrokeById(id) {
+  if (!id) return null;
+  return boardState.history.find((item) => item && !item.opType && item.id === id) || null;
+}
+
+function setSelectedStroke(id) {
+  const next = id || null;
+  if (selectedStrokeId === next) return;
+  selectedStrokeId = next;
+  if (!next) {
+    hoveredHandleIndex = -1;
+    renderer.setActiveHandleIndex(-1);
+  }
+  renderer.setSelectedStroke(selectedStrokeId);
+  updateCanvasCursor();
+  updateBodyState();
+}
+
+function clearHoverState() {
+  if (hoveredStrokeId !== null || hoveredHandleIndex !== -1) {
+    hoveredStrokeId = null;
+    hoveredHandleIndex = -1;
+    renderer.setHoveredStroke(null);
+    renderer.setActiveHandleIndex(-1);
+  }
+}
+
+function updateStrokeHover(pt) {
+  if (movingStroke || draggingVertex) {
+    return false;
+  }
+  if (activeTool !== 'pen' || lastPointerType !== 'mouse' || !joined || activeLocalStrokeId) {
+    clearHoverState();
+    return false;
+  }
+
+  let nextStrokeId = null;
+  let nextHandleIdx = -1;
+
+  if (selectedStrokeId) {
+    const selected = getStrokeById(selectedStrokeId);
+    if (selected) {
+      const handle = hitTestStrokeHandle(selected, pt, 13);
+      if (handle) {
+        nextStrokeId = selected.id;
+        nextHandleIdx = handle.index;
+      }
+    }
+  }
+
+  if (!nextStrokeId) {
+    const hit = hitTestStrokeExact(boardState.history, pt, 2.5);
+    if (hit) {
+      nextStrokeId = hit.id;
+    }
+  }
+
+  const changed = nextStrokeId !== hoveredStrokeId || nextHandleIdx !== hoveredHandleIndex;
+  if (changed) {
+    hoveredStrokeId = nextStrokeId;
+    hoveredHandleIndex = nextHandleIdx;
+    renderer.setHoveredStroke(hoveredStrokeId);
+    renderer.setActiveHandleIndex(hoveredHandleIndex);
+  }
+  return changed;
+}
+
 function updateCanvasCursor() {
-  if (movingStroke) {
+  if (movingStroke || draggingVertex) {
     canvasEl.style.cursor = 'grabbing';
+  } else if (
+    activeTool === 'pen' &&
+    cursorOverCanvas &&
+    lastPointerType === 'mouse' &&
+    joined &&
+    hoveredHandleIndex >= 0
+  ) {
+    canvasEl.style.cursor = 'move';
+  } else if (
+    activeTool === 'pen' &&
+    cursorOverCanvas &&
+    lastPointerType === 'mouse' &&
+    joined &&
+    hoveredStrokeId
+  ) {
+    canvasEl.style.cursor = hoveredStrokeId === selectedStrokeId ? 'grab' : 'pointer';
   } else if (cursorOverCanvas && lastPointerType === 'mouse' && joined) {
     canvasEl.style.cursor = 'none';
   } else if (activeTool === 'eraser') {
@@ -262,7 +582,16 @@ function updateCanvasCursor() {
 
 function updateLocalCursorVisual() {
   if (!localCursorEl) return;
-  if (!cursorOverCanvas || lastPointerType !== 'mouse' || !joined || !cursorLogicalPt) {
+  const usingNativeSelectCursor =
+    Boolean(movingStroke || draggingVertex) ||
+    (activeTool === 'pen' && Boolean(hoveredStrokeId || hoveredHandleIndex >= 0));
+  if (
+    !cursorOverCanvas ||
+    lastPointerType !== 'mouse' ||
+    !joined ||
+    !cursorLogicalPt ||
+    usingNativeSelectCursor
+  ) {
     localCursorEl.hidden = true;
     return;
   }
@@ -313,6 +642,7 @@ function updateToolbarState() {
     color: activeColor,
     canUndo,
     canRedo,
+    canClear: hasBoardContent(boardState),
     onlineCount,
   });
   if (mobileOnlineCount) {
@@ -329,6 +659,9 @@ function updateBodyState() {
   document.body.dataset.canRedo = String(canRedo);
   document.body.dataset.zoom = String(zoomToPercent(currentZoom));
   document.body.dataset.movingStroke = movingStroke ? movingStroke.strokeId : '';
+  document.body.dataset.selectedStroke = selectedStrokeId || '';
+  document.body.dataset.hoveredStroke = hoveredStrokeId || '';
+  document.body.dataset.draggingVertex = draggingVertex ? String(draggingVertex.vertex.index) : '';
 }
 
 let popupClearTimer = 0;
@@ -423,6 +756,29 @@ function handleServerMessage(msg) {
       break;
     }
 
+    case 'board:clear': {
+      const s = msg.state;
+      closeLineContextMenu();
+      setSelectedStroke(null);
+      clearHoverState();
+      symbolOverlay.select(null);
+      boardState.history = s && Array.isArray(s.history) ? s.history : [];
+      boardState.redoStack = [];
+      boardState.symbols = s && Array.isArray(s.symbols) ? s.symbols : [];
+      boardState.seenIds = new Set(boardState.history.map((item) => item.id));
+      boardState.activeStrokes = new Map();
+      canUndo = s ? Boolean(s.canUndo) : boardState.history.length > 0;
+      canRedo = s ? Boolean(s.canRedo) : false;
+      renderer.setState(boardState.history, boardState.activeStrokes, boardState.symbols);
+      renderer.invalidateCommitted();
+      symbolOverlay.sync();
+      updateCanvasCursor();
+      updateToolbarState();
+      updateDrawingPopup();
+      updateBodyState();
+      break;
+    }
+
     case 'users:update': {
       onlineCount = Array.isArray(msg.users) ? msg.users.length : 0;
       updateToolbarState();
@@ -481,7 +837,10 @@ function handleServerMessage(msg) {
 
     case 'stroke:move': {
       if (msg.id && Array.isArray(msg.points)) {
-        if (!movingStroke || movingStroke.strokeId !== msg.id) {
+        const locallyEditing =
+          (movingStroke && movingStroke.strokeId === msg.id) ||
+          (draggingVertex && draggingVertex.strokeId === msg.id);
+        if (!locallyEditing) {
           moveStrokePoints(boardState, msg.id, msg.points, false);
           renderer.invalidateCommitted();
         }
@@ -492,6 +851,37 @@ function handleServerMessage(msg) {
         updateToolbarState();
         updateBodyState();
       }
+      break;
+    }
+
+    case 'stroke:update': {
+      if (msg.id) {
+        updateStrokeStyle(
+          boardState,
+          msg.id,
+          { color: msg.color, points: msg.points, sharp: msg.sharp },
+          false
+        );
+        renderer.invalidateCommitted();
+      }
+      canUndo = Boolean(msg.canUndo);
+      canRedo = Boolean(msg.canRedo);
+      updateToolbarState();
+      updateBodyState();
+      break;
+    }
+
+    case 'stroke:delete': {
+      if (msg.id) {
+        deleteStroke(boardState, msg.id, false);
+        if (selectedStrokeId === msg.id) setSelectedStroke(null);
+        if (contextMenuStrokeId === msg.id) closeLineContextMenu();
+        renderer.invalidateCommitted();
+      }
+      canUndo = Boolean(msg.canUndo);
+      canRedo = Boolean(msg.canRedo);
+      updateToolbarState();
+      updateBodyState();
       break;
     }
 
@@ -538,8 +928,35 @@ function handleServerMessage(msg) {
     }
 
     case 'board:undo': {
-      if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
+      if (msg.fullState) {
+        const s = msg.fullState;
+        closeLineContextMenu();
+        setSelectedStroke(null);
+        clearHoverState();
+        symbolOverlay.select(null);
+        boardState.history = Array.isArray(s.history) ? s.history : [];
+        boardState.symbols = Array.isArray(s.symbols) ? s.symbols : [];
+        boardState.seenIds = new Set(boardState.history.map((item) => item.id));
+        boardState.activeStrokes = new Map();
+        renderer.setState(boardState.history, boardState.activeStrokes, boardState.symbols);
+        renderer.invalidateCommitted();
+        symbolOverlay.sync();
+      } else if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
         moveStrokePoints(boardState, msg.movedStroke.id, msg.movedStroke.points, false);
+        renderer.invalidateCommitted();
+      } else if (msg.updatedStroke && msg.updatedStroke.id) {
+        updateStrokeStyle(boardState, msg.updatedStroke.id, msg.updatedStroke, false);
+        renderer.invalidateCommitted();
+      } else if (msg.restoredStroke && msg.restoredStroke.stroke) {
+        const restore = msg.restoredStroke.stroke;
+        if (!boardState.history.some((s) => s && !s.opType && s.id === restore.id)) {
+          const insertAt = Math.max(
+            0,
+            Math.min(boardState.history.length, msg.restoredStroke.index ?? boardState.history.length)
+          );
+          boardState.history.splice(insertAt, 0, restore);
+          boardState.seenIds.add(restore.id);
+        }
         renderer.invalidateCommitted();
       } else if (Array.isArray(msg.symbols)) {
         boardState.symbols = msg.symbols;
@@ -551,8 +968,10 @@ function handleServerMessage(msg) {
         if (idx !== -1) {
           const [removed] = boardState.history.splice(idx, 1);
           boardState.redoStack.push(removed);
+          if (selectedStrokeId === targetId) setSelectedStroke(null);
         } else {
-          undoAction(boardState);
+          const undone = undoAction(boardState);
+          if (undone && undone.id === selectedStrokeId) setSelectedStroke(null);
         }
         renderer.invalidateCommitted();
       }
@@ -564,8 +983,28 @@ function handleServerMessage(msg) {
     }
 
     case 'board:redo': {
-      if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
+      if (msg.fullState) {
+        const s = msg.fullState;
+        closeLineContextMenu();
+        setSelectedStroke(null);
+        clearHoverState();
+        symbolOverlay.select(null);
+        boardState.history = Array.isArray(s.history) ? s.history : [];
+        boardState.symbols = Array.isArray(s.symbols) ? s.symbols : [];
+        boardState.seenIds = new Set(boardState.history.map((item) => item.id));
+        boardState.activeStrokes = new Map();
+        renderer.setState(boardState.history, boardState.activeStrokes, boardState.symbols);
+        renderer.invalidateCommitted();
+        symbolOverlay.sync();
+      } else if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
         moveStrokePoints(boardState, msg.movedStroke.id, msg.movedStroke.points, false);
+        renderer.invalidateCommitted();
+      } else if (msg.updatedStroke && msg.updatedStroke.id) {
+        updateStrokeStyle(boardState, msg.updatedStroke.id, msg.updatedStroke, false);
+        renderer.invalidateCommitted();
+      } else if (msg.deletedStrokeId) {
+        deleteStroke(boardState, msg.deletedStrokeId, false);
+        if (selectedStrokeId === msg.deletedStrokeId) setSelectedStroke(null);
         renderer.invalidateCommitted();
       } else if (Array.isArray(msg.symbols)) {
         boardState.symbols = msg.symbols;
@@ -694,11 +1133,12 @@ function clearLongPressTimer() {
 
 function flushMoveStrokeSend() {
   moveSendRaf = 0;
-  if (!movingStroke) return;
+  const active = draggingVertex || movingStroke;
+  if (!active) return;
   sendWs({
     type: 'stroke:move',
-    id: movingStroke.strokeId,
-    points: movingStroke.currentPoints,
+    id: active.strokeId,
+    points: active.currentPoints,
     commit: false,
   });
 }
@@ -732,20 +1172,134 @@ function onPointerDown(e) {
   // If tapping a placed symbol with pen, wait briefly to see if it's a tap (select) or drag (draw)
   const hitSym = activeTool === 'pen' ? hitTestSymbol(boardState.symbols, pt, 8) : null;
   if (hitSym) {
+    setSelectedStroke(null);
     pendingSymbolTap = { pointerId: e.pointerId, startPt: pt, symbolId: hitSym.id };
     return;
   }
 
-  // Tapping empty canvas deselects any currently selected symbol
+  // With pen tool: handle selected vertex drag, selected line drag, or exact click-to-select/move on mouse
+  if (activeTool === 'pen') {
+    const currentSelected = getStrokeById(selectedStrokeId);
+    if (currentSelected) {
+      const handle = hitTestStrokeHandle(currentSelected, pt, 13);
+      if (handle) {
+        if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+        activePointerId = e.pointerId;
+        draggingVertex = {
+          pointerId: e.pointerId,
+          strokeId: currentSelected.id,
+          vertex: handle,
+          beforePoints: currentSelected.points.map((p) => ({ ...p })),
+          currentPoints: currentSelected.points.map((p) => ({ ...p })),
+          moved: false,
+        };
+        hoveredStrokeId = currentSelected.id;
+        hoveredHandleIndex = handle.index;
+        renderer.setHoveredStroke(currentSelected.id);
+        renderer.setActiveHandleIndex(handle.index);
+        updateCanvasCursor();
+        updateBodyState();
+        return;
+      }
+
+      const hitSelectedBody = hitTestStrokeExact([currentSelected], pt, 3);
+      if (hitSelectedBody) {
+        if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+        activePointerId = e.pointerId;
+        movingStroke = {
+          pointerId: e.pointerId,
+          strokeId: currentSelected.id,
+          startPt: pt,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          beforePoints: currentSelected.points.map((p) => ({ ...p })),
+          currentPoints: currentSelected.points.map((p) => ({ ...p })),
+          moved: false,
+        };
+        clearLongPressTimer();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = 0;
+          if (movingStroke && movingStroke.pointerId === e.pointerId && !movingStroke.moved) {
+            const id = movingStroke.strokeId;
+            try {
+              canvasEl.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore
+            }
+            movingStroke = null;
+            activePointerId = null;
+            renderer.setHighlightedStroke(null);
+            updateCanvasCursor();
+            updateBodyState();
+            openLineContextMenu(id, e.clientX, e.clientY);
+          }
+        }, 420);
+        updateCanvasCursor();
+        updateBodyState();
+        return;
+      }
+    }
+
+    // On mouse (with hover), clicking *directly* on any drawn line selects it and allows immediate mm-accurate drag
+    if (lastPointerType === 'mouse') {
+      const exactHit = hitTestStrokeExact(boardState.history, pt, 2.5);
+      if (exactHit && Array.isArray(exactHit.points) && exactHit.points.length > 0) {
+        if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+        setSelectedStroke(exactHit.id);
+        hoveredStrokeId = exactHit.id;
+        hoveredHandleIndex = -1;
+        renderer.setHoveredStroke(exactHit.id);
+        renderer.setActiveHandleIndex(-1);
+        activePointerId = e.pointerId;
+        movingStroke = {
+          pointerId: e.pointerId,
+          strokeId: exactHit.id,
+          startPt: pt,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          beforePoints: exactHit.points.map((p) => ({ ...p })),
+          currentPoints: exactHit.points.map((p) => ({ ...p })),
+          moved: false,
+        };
+        clearLongPressTimer();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = 0;
+          if (movingStroke && movingStroke.pointerId === e.pointerId && !movingStroke.moved) {
+            const id = movingStroke.strokeId;
+            try {
+              canvasEl.releasePointerCapture(e.pointerId);
+            } catch {
+              // Ignore
+            }
+            movingStroke = null;
+            activePointerId = null;
+            renderer.setHighlightedStroke(null);
+            updateCanvasCursor();
+            updateBodyState();
+            openLineContextMenu(id, e.clientX, e.clientY);
+          }
+        }, 420);
+        updateCanvasCursor();
+        updateBodyState();
+        return;
+      }
+    }
+  }
+
+  // Clicking/tapping empty canvas deselects any currently selected symbol or line
   if (symbolOverlay.getSelectedId()) {
     symbolOverlay.select(null);
   }
+  if (selectedStrokeId) {
+    setSelectedStroke(null);
+  }
+  clearHoverState();
+  updateCanvasCursor();
 
   beginStrokeAt(e.pointerId, pt);
 
-  // If pressing on an existing drawn stroke with pen, arm long-press move mode.
-  // Moving >= 7px before 380ms cancels immediately so drawing over existing ink is never blocked.
-  if (activeTool === 'pen') {
+  // On touchscreens (no hover), holding still on a line selects & moves it; dragging right away draws over it.
+  if (activeTool === 'pen' && lastPointerType !== 'mouse') {
     const hitLine = hitTestStroke(boardState.history, pt, 10);
     if (hitLine && Array.isArray(hitLine.points) && hitLine.points.length > 0) {
       const candidate = {
@@ -768,7 +1322,7 @@ function onPointerDown(e) {
           return;
         }
 
-        // Switch cleanly from dot-drawing to moving the target stroke
+        // Switch cleanly from dot-drawing to selecting/moving the target stroke
         const tempStrokeId = activeLocalStrokeId;
         if (flushPointsRaf) {
           cancelAnimationFrame(flushPointsRaf);
@@ -781,6 +1335,7 @@ function onPointerDown(e) {
           activeLocalStrokeId = null;
         }
 
+        setSelectedStroke(candidate.strokeId);
         movingStroke = {
           pointerId: candidate.pointerId,
           strokeId: candidate.strokeId,
@@ -788,6 +1343,9 @@ function onPointerDown(e) {
           beforePoints: candidate.beforePoints,
           currentPoints: candidate.beforePoints.map((p) => ({ ...p })),
           moved: false,
+          fromLongPress: true,
+          menuClientX: candidate.startClientX,
+          menuClientY: candidate.startClientY,
         };
         longPressCandidate = null;
         renderer.setHighlightedStroke(movingStroke.strokeId);
@@ -811,7 +1369,8 @@ function onPointerMove(e) {
     const entered = !cursorOverCanvas;
     cursorOverCanvas = true;
     cursorLogicalPt = pt;
-    if (entered) {
+    const hoverChanged = updateStrokeHover(pt);
+    if (entered || hoverChanged) {
       updateCanvasCursor();
     } else {
       updateLocalCursorVisual();
@@ -831,8 +1390,28 @@ function onPointerMove(e) {
     return;
   }
 
+  if (draggingVertex && e.pointerId === draggingVertex.pointerId && pt) {
+    e.preventDefault();
+    const nextPts = applyVertexDrag(draggingVertex.beforePoints, draggingVertex.vertex, pt);
+    draggingVertex.currentPoints = nextPts;
+    draggingVertex.moved = true;
+    moveStrokePoints(boardState, draggingVertex.strokeId, nextPts, false);
+    renderer.invalidateCommitted();
+    if (!moveSendRaf) {
+      moveSendRaf = requestAnimationFrame(flushMoveStrokeSend);
+    }
+    return;
+  }
+
   if (movingStroke && e.pointerId === movingStroke.pointerId && pt) {
     e.preventDefault();
+    if (
+      longPressTimer &&
+      movingStroke.startClientX !== undefined &&
+      Math.hypot(e.clientX - movingStroke.startClientX, e.clientY - movingStroke.startClientY) >= 3
+    ) {
+      clearLongPressTimer();
+    }
     const rawDx = pt.x - movingStroke.startPt.x;
     const rawDy = pt.y - movingStroke.startPt.y;
     const bounds = getStrokeBounds(movingStroke.beforePoints);
@@ -898,7 +1477,49 @@ function finishLocalStroke(e) {
     longPressCandidate = null;
   }
 
+  if (draggingVertex && e.pointerId === draggingVertex.pointerId) {
+    if (moveSendRaf) {
+      cancelAnimationFrame(moveSendRaf);
+      moveSendRaf = 0;
+    }
+    try {
+      canvasEl.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (draggingVertex.moved) {
+      moveStrokePoints(
+        boardState,
+        draggingVertex.strokeId,
+        draggingVertex.currentPoints,
+        true,
+        draggingVertex.beforePoints
+      );
+      sendWs({
+        type: 'stroke:move',
+        id: draggingVertex.strokeId,
+        points: draggingVertex.currentPoints,
+        beforePoints: draggingVertex.beforePoints,
+        commit: true,
+      });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+    }
+    draggingVertex = null;
+    activePointerId = null;
+    renderer.invalidateCommitted();
+    if (lastPointerType === 'mouse' && cursorLogicalPt) {
+      updateStrokeHover(cursorLogicalPt);
+    }
+    updateCanvasCursor();
+    updateToolbarState();
+    updateDrawingPopup();
+    updateBodyState();
+    return;
+  }
+
   if (movingStroke && e.pointerId === movingStroke.pointerId) {
+    clearLongPressTimer();
     if (moveSendRaf) {
       cancelAnimationFrame(moveSendRaf);
       moveSendRaf = 0;
@@ -926,14 +1547,24 @@ function finishLocalStroke(e) {
       canUndo = boardState.history.length > 0;
       canRedo = false;
     }
+    const wasLongPressNoDrag = movingStroke.fromLongPress && !movingStroke.moved;
+    const menuStrokeId = movingStroke.strokeId;
+    const menuX = movingStroke.menuClientX;
+    const menuY = movingStroke.menuClientY;
     movingStroke = null;
     activePointerId = null;
     renderer.setHighlightedStroke(null);
     renderer.invalidateCommitted();
+    if (lastPointerType === 'mouse' && cursorLogicalPt) {
+      updateStrokeHover(cursorLogicalPt);
+    }
     updateCanvasCursor();
     updateToolbarState();
     updateDrawingPopup();
     updateBodyState();
+    if (wasLongPressNoDrag) {
+      openLineContextMenu(menuStrokeId, menuX, menuY);
+    }
     return;
   }
 
@@ -1006,6 +1637,137 @@ function finishLocalStroke(e) {
   updateBodyState();
 }
 
+// Right-click / long-press floating Line Options Menu helpers
+let contextMenuStrokeId = null;
+
+function closeLineContextMenu() {
+  contextMenuStrokeId = null;
+  if (lineContextMenu) lineContextMenu.hidden = true;
+}
+
+function renderLineMenuColors(currentColorHex) {
+  if (!lineMenuColors) return;
+  const activeUpper = (currentColorHex || '#111827').toUpperCase();
+  lineMenuColors.innerHTML = '';
+  for (const col of ALL_COLORS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('role', 'menuitemradio');
+    const isCurrent = col.hex.toUpperCase() === activeUpper;
+    btn.setAttribute('aria-checked', String(isCurrent));
+    btn.setAttribute('aria-label', `Change line color to ${col.label}`);
+    btn.dataset.colorHex = col.hex;
+    btn.style.backgroundColor = col.hex;
+    btn.className = `w-7 h-7 rounded-full cursor-pointer transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-1 ${
+      isCurrent ? 'ring-2 ring-offset-2 ring-slate-900 scale-105' : 'border border-black/10'
+    }`;
+    btn.addEventListener('click', () => {
+      if (!contextMenuStrokeId) return;
+      const targetId = contextMenuStrokeId;
+      updateStrokeStyle(boardState, targetId, { color: col.hex }, true);
+      renderer.invalidateCommitted();
+      sendWs({ type: 'stroke:update', id: targetId, color: col.hex });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+      closeLineContextMenu();
+      updateToolbarState();
+      updateBodyState();
+    });
+    lineMenuColors.appendChild(btn);
+  }
+}
+
+function openLineContextMenu(strokeId, clientX, clientY) {
+  const stroke = getStrokeById(strokeId);
+  if (!stroke || !lineContextMenu) return;
+  contextMenuStrokeId = strokeId;
+  setSelectedStroke(strokeId);
+  renderLineMenuColors(stroke.color);
+
+  lineContextMenu.hidden = false;
+  const mw = lineContextMenu.offsetWidth || 216;
+  const mh = lineContextMenu.offsetHeight || 190;
+  const x = Math.max(8, Math.min(window.innerWidth - mw - 8, clientX + 6));
+  const y = Math.max(8, Math.min(window.innerHeight - mh - 8, clientY + 6));
+  lineContextMenu.style.left = `${Math.round(x)}px`;
+  lineContextMenu.style.top = `${Math.round(y)}px`;
+}
+
+if (lineMenuRightAngle) {
+  lineMenuRightAngle.addEventListener('click', () => {
+    if (!contextMenuStrokeId) return;
+    const stroke = getStrokeById(contextMenuStrokeId);
+    if (!stroke) return closeLineContextMenu();
+    const res = makeStrokeRightAngled(stroke.points);
+    if (res) {
+      updateStrokeStyle(boardState, stroke.id, { points: res.points, sharp: true }, true);
+      renderer.invalidateCommitted();
+      sendWs({ type: 'stroke:update', id: stroke.id, points: res.points, sharp: true });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+      updateToolbarState();
+      updateBodyState();
+    }
+    closeLineContextMenu();
+  });
+}
+
+if (lineMenuStraight) {
+  lineMenuStraight.addEventListener('click', () => {
+    if (!contextMenuStrokeId) return;
+    const stroke = getStrokeById(contextMenuStrokeId);
+    if (!stroke) return closeLineContextMenu();
+    const res = straightenStrokeEndToEnd(stroke.points);
+    if (res) {
+      updateStrokeStyle(boardState, stroke.id, { points: res.points, sharp: true }, true);
+      renderer.invalidateCommitted();
+      sendWs({ type: 'stroke:update', id: stroke.id, points: res.points, sharp: true });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+      updateToolbarState();
+      updateBodyState();
+    }
+    closeLineContextMenu();
+  });
+}
+
+if (lineMenuDelete) {
+  lineMenuDelete.addEventListener('click', () => {
+    if (!contextMenuStrokeId) return;
+    const targetId = contextMenuStrokeId;
+    closeLineContextMenu();
+    setSelectedStroke(null);
+    clearHoverState();
+    deleteStroke(boardState, targetId, true);
+    renderer.invalidateCommitted();
+    sendWs({ type: 'stroke:delete', id: targetId });
+    canUndo = boardState.history.length > 0;
+    canRedo = false;
+    updateCanvasCursor();
+    updateToolbarState();
+    updateBodyState();
+  });
+}
+
+// Dismiss line options menu when clicking anywhere outside it
+window.addEventListener('pointerdown', (e) => {
+  if (lineContextMenu && !lineContextMenu.hidden && !lineContextMenu.contains(e.target)) {
+    closeLineContextMenu();
+  }
+});
+
+// Right-click on any drawn line opens the Line Options Menu right at the cursor
+canvasEl.addEventListener('contextmenu', (e) => {
+  if (!joined) return;
+  const pt = renderer.clientToLogical(e.clientX, e.clientY);
+  if (!pt) return;
+  const hit = hitTestStrokeExact(boardState.history, pt, 6);
+  if (!hit) return;
+  e.preventDefault();
+  if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+  openLineContextMenu(hit.id, e.clientX, e.clientY);
+});
+
 canvasEl.addEventListener('pointerdown', onPointerDown);
 canvasEl.addEventListener('pointermove', onPointerMove);
 canvasEl.addEventListener('pointerup', finishLocalStroke);
@@ -1019,8 +1781,9 @@ canvasEl.addEventListener('pointerenter', (e) => {
   }
 });
 canvasEl.addEventListener('pointerleave', (e) => {
-  if ((e.pointerType || 'mouse') === 'mouse' && !movingStroke && activePointerId === null) {
+  if ((e.pointerType || 'mouse') === 'mouse' && !movingStroke && !draggingVertex && activePointerId === null) {
     cursorOverCanvas = false;
+    clearHoverState();
     updateCanvasCursor();
   }
 });
@@ -1031,8 +1794,10 @@ window.addEventListener('keydown', (e) => {
   const targetTag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
   const isTyping = targetTag === 'input' || targetTag === 'textarea';
 
-  if (e.key === 'Escape' && symbolOverlay.getSelectedId()) {
-    symbolOverlay.select(null);
+  if (e.key === 'Escape' && (symbolOverlay.getSelectedId() || selectedStrokeId || contextMenuStrokeId)) {
+    closeLineContextMenu();
+    if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+    if (selectedStrokeId) setSelectedStroke(null);
     return;
   }
 
@@ -1045,6 +1810,31 @@ window.addEventListener('keydown', (e) => {
     sendWs({ type: 'symbol:delete', id });
     updateBodyState();
     return;
+  }
+
+  // PC keyboard arrow keys pan the zoomed-in canvas smoothly without triggering drawing
+  if (!isTyping && e.target !== btnZoom && !e.ctrlKey && !e.metaKey && !e.altKey && currentZoom > MIN_ZOOM) {
+    const step = e.shiftKey ? 120 : 60;
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      canvasViewport.scrollTop -= step;
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      canvasViewport.scrollTop += step;
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      canvasViewport.scrollLeft -= step;
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      canvasViewport.scrollLeft += step;
+      return;
+    }
   }
 
   const isMod = e.ctrlKey || e.metaKey;
@@ -1193,8 +1983,16 @@ function applyCanvasZoom(nextZoom, preserveCenter = true) {
       : 0.5;
 
   currentZoom = clamped;
+  const isZoomed = clamped > MIN_ZOOM;
+  canvasViewport.dataset.zoomed = isZoomed ? 'true' : 'false';
   canvasFrame.style.width = `${Math.round(baseCanvasW * clamped)}px`;
   canvasFrame.style.height = `${Math.round(baseCanvasH * clamped)}px`;
+  if (panJoystick) {
+    panJoystick.hidden = !isZoomed;
+    if (!isZoomed) {
+      resetPanJoystick();
+    }
+  }
   updateZoomButtonVisual(clamped);
   updateLocalCursorVisual();
   updateBodyState();
@@ -1209,6 +2007,351 @@ function applyCanvasZoom(nextZoom, preserveCenter = true) {
       oldCenterRatioY * canvasViewport.scrollHeight - canvasViewport.clientHeight / 2
     );
   }
+  syncCanvasRuler();
+}
+
+// Sparse horizontal coordinate ruler (only 7 numbers: 0, 200, 400, 600, 800, 1000, 1200)
+const RULER_TICKS = [0, 200, 400, 600, 800, 1000, 1200];
+if (canvasRulerTrack) {
+  canvasRulerTrack.innerHTML = RULER_TICKS.map((val, idx) => {
+    const edge = idx === 0 ? ' data-edge="start"' : idx === RULER_TICKS.length - 1 ? ' data-edge="end"' : '';
+    return `<span class="canvas-ruler-mark"${edge} style="left: ${(val / CANVAS_WIDTH) * 100}%">${val}</span>`;
+  }).join('');
+}
+
+function syncCanvasRuler() {
+  if (!canvasRulerTrack || !canvasAreaEl || !canvasFrame) return;
+  const areaRect = canvasAreaEl.getBoundingClientRect();
+  const frameRect = canvasFrame.getBoundingClientRect();
+  const offsetX = frameRect.left - areaRect.left;
+  canvasRulerTrack.style.width = `${frameRect.width}px`;
+  canvasRulerTrack.style.transform = `translate3d(${offsetX}px, 0, 0)`;
+}
+
+// Grid style & Theme preferences (persisted in localStorage)
+const PREFS_STORAGE_KEY = 'likecanvas_prefs';
+let uiPrefs = {
+  gridStyle: 'dotted', // 'plain' | 'lines' | 'dotted'
+  appTheme: 'light', // 'light' | 'dark' | 'color'
+  appColor: '#e0f2fe',
+  canvasTheme: 'light', // 'light' | 'dark' | 'color'
+  canvasColor: '#fefce8',
+};
+
+function loadUiPrefs() {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    if (parsed.gridStyle === 'plain' || parsed.gridStyle === 'lines' || parsed.gridStyle === 'dotted') {
+      uiPrefs.gridStyle = parsed.gridStyle;
+    }
+    if (parsed.appTheme === 'light' || parsed.appTheme === 'dark' || parsed.appTheme === 'color') {
+      uiPrefs.appTheme = parsed.appTheme;
+    }
+    if (parsed.canvasTheme === 'light' || parsed.canvasTheme === 'dark' || parsed.canvasTheme === 'color') {
+      uiPrefs.canvasTheme = parsed.canvasTheme;
+    }
+    if (typeof parsed.appColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.appColor)) {
+      uiPrefs.appColor = parsed.appColor;
+    }
+    if (typeof parsed.canvasColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.canvasColor)) {
+      uiPrefs.canvasColor = parsed.canvasColor;
+    }
+  } catch {
+    // Ignore invalid storage
+  }
+}
+
+function saveUiPrefs() {
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(uiPrefs));
+  } catch {
+    // Ignore storage quota/privacy failures
+  }
+}
+
+function hexLuminance(hex) {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return 1;
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function resolveCanvasBgColor() {
+  if (uiPrefs.canvasTheme === 'dark') return '#0f172a';
+  if (uiPrefs.canvasTheme === 'color') return uiPrefs.canvasColor;
+  return '#FFFFFF';
+}
+
+function applyUiPrefs(persist = true) {
+  const root = document.documentElement;
+  if (uiPrefs.appTheme === 'dark') {
+    root.dataset.appTheme = 'dark';
+    root.style.removeProperty('--app-bg');
+    root.style.removeProperty('--app-surface');
+    root.style.removeProperty('--app-card');
+    root.style.removeProperty('--app-border');
+    root.style.removeProperty('--app-text');
+  } else if (uiPrefs.appTheme === 'color') {
+    const hex = uiPrefs.appColor;
+    const dark = hexLuminance(hex) < 0.45;
+    root.dataset.appTheme = 'color';
+    root.style.setProperty('--app-bg', hex);
+    root.style.setProperty('--app-surface', dark ? 'rgba(15, 23, 42, 0.72)' : 'rgba(255, 255, 255, 0.78)');
+    root.style.setProperty('--app-card', dark ? 'rgba(30, 41, 59, 0.85)' : 'rgba(255, 255, 255, 0.88)');
+    root.style.setProperty('--app-border', dark ? 'rgba(255, 255, 255, 0.18)' : 'rgba(15, 23, 42, 0.16)');
+    root.style.setProperty('--app-text', dark ? '#f1f5f9' : '#0f172a');
+  } else {
+    root.removeAttribute('data-app-theme');
+    root.style.removeProperty('--app-bg');
+    root.style.removeProperty('--app-surface');
+    root.style.removeProperty('--app-card');
+    root.style.removeProperty('--app-border');
+    root.style.removeProperty('--app-text');
+  }
+
+  const canvasBg = resolveCanvasBgColor();
+  renderer.setBackgroundOptions({ gridStyle: uiPrefs.gridStyle, canvasBg });
+
+  if (themePreviewDot) {
+    themePreviewDot.style.backgroundColor =
+      uiPrefs.appTheme === 'dark' ? '#0f172a' : uiPrefs.appTheme === 'color' ? uiPrefs.appColor : '#ffffff';
+  }
+  if (inputThemeColor) inputThemeColor.value = uiPrefs.appColor;
+  if (inputCanvasColor) inputCanvasColor.value = uiPrefs.canvasColor;
+
+  if (gridThemePopover) {
+    gridThemePopover.querySelectorAll('[data-grid-choice]').forEach((btn) => {
+      const active = btn.dataset.gridChoice === uiPrefs.gridStyle;
+      btn.dataset.active = String(active);
+      btn.setAttribute('aria-checked', String(active));
+      const check = btn.querySelector('.grid-check');
+      if (check) check.textContent = active ? '✓' : '';
+    });
+    const activeChecks = {
+      light: uiPrefs.appTheme === 'light' && uiPrefs.canvasTheme === 'light',
+      'light-canvas': uiPrefs.canvasTheme === 'light' && uiPrefs.appTheme !== 'light',
+      dark: uiPrefs.appTheme === 'dark' && uiPrefs.canvasTheme === 'dark',
+      'dark-canvas': uiPrefs.canvasTheme === 'dark' && uiPrefs.appTheme !== 'dark',
+    };
+    gridThemePopover.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+      const active = Boolean(activeChecks[btn.dataset.themeChoice]);
+      btn.dataset.active = String(active);
+      const check = btn.querySelector('.theme-check');
+      if (check) check.textContent = active ? '✓' : '';
+    });
+  }
+
+  if (persist) saveUiPrefs();
+}
+
+function positionGridThemePopover() {
+  if (!btnGridMenu || !gridThemePopover || gridThemePopover.hidden) return;
+  const br = btnGridMenu.getBoundingClientRect();
+  const popW = gridThemePopover.offsetWidth || 212;
+  const popH = gridThemePopover.offsetHeight || 200;
+  let left = br.left + br.width / 2 - popW / 2;
+  left = Math.max(8, Math.min(window.innerWidth - popW - 8, left));
+  const top = Math.max(8, br.top - popH - 10);
+  gridThemePopover.style.left = `${Math.round(left)}px`;
+  gridThemePopover.style.top = `${Math.round(top)}px`;
+}
+
+function setGridMenuOpen(open, showThemes = false) {
+  if (!btnGridMenu || !gridThemePopover) return;
+  gridThemePopover.hidden = !open;
+  btnGridMenu.setAttribute('aria-expanded', String(open));
+  if (open) {
+    if (gridMenuMain) gridMenuMain.hidden = showThemes;
+    if (gridMenuThemes) gridMenuThemes.hidden = !showThemes;
+    positionGridThemePopover();
+  }
+}
+
+if (btnGridMenu && gridThemePopover) {
+  btnGridMenu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setGridMenuOpen(gridThemePopover.hidden, false);
+  });
+
+  if (btnOpenThemeMenu) {
+    btnOpenThemeMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (gridMenuMain) gridMenuMain.hidden = true;
+      if (gridMenuThemes) gridMenuThemes.hidden = false;
+      positionGridThemePopover();
+    });
+  }
+
+  if (btnBackGridMenu) {
+    btnBackGridMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (gridMenuMain) gridMenuMain.hidden = false;
+      if (gridMenuThemes) gridMenuThemes.hidden = true;
+      positionGridThemePopover();
+    });
+  }
+
+  gridThemePopover.querySelectorAll('[data-grid-choice]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uiPrefs.gridStyle = btn.dataset.gridChoice;
+      applyUiPrefs(true);
+    });
+  });
+
+  gridThemePopover.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const choice = btn.dataset.themeChoice;
+      if (choice === 'light') {
+        uiPrefs.appTheme = 'light';
+        uiPrefs.canvasTheme = 'light';
+      } else if (choice === 'light-canvas') {
+        uiPrefs.canvasTheme = 'light';
+      } else if (choice === 'dark') {
+        uiPrefs.appTheme = 'dark';
+        uiPrefs.canvasTheme = 'dark';
+      } else if (choice === 'dark-canvas') {
+        uiPrefs.canvasTheme = 'dark';
+      }
+      applyUiPrefs(true);
+    });
+  });
+
+  if (inputThemeColor) {
+    inputThemeColor.addEventListener('input', () => {
+      uiPrefs.appTheme = 'color';
+      uiPrefs.appColor = inputThemeColor.value;
+      uiPrefs.canvasTheme = 'color';
+      uiPrefs.canvasColor = inputThemeColor.value;
+      applyUiPrefs(true);
+    });
+  }
+
+  if (inputCanvasColor) {
+    inputCanvasColor.addEventListener('input', () => {
+      uiPrefs.canvasTheme = 'color';
+      uiPrefs.canvasColor = inputCanvasColor.value;
+      applyUiPrefs(true);
+    });
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (gridThemePopover.hidden) return;
+    if (!gridThemePopover.contains(e.target) && !btnGridMenu.contains(e.target)) {
+      setGridMenuOpen(false);
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !gridThemePopover.hidden) {
+      setGridMenuOpen(false);
+    }
+  });
+}
+
+loadUiPrefs();
+applyUiPrefs(false);
+
+// Floating game-style pan joystick (smooth continuous 360-degree scrolling in zoom mode)
+const JOYSTICK_MAX_RADIUS = 26;
+const JOYSTICK_PAN_SPEED_PX_S = 900;
+let joystickPointerId = null;
+let joystickVec = { nx: 0, ny: 0 };
+let joystickRaf = 0;
+let joystickLastTs = 0;
+
+function stopJoystickLoop() {
+  if (joystickRaf) {
+    cancelAnimationFrame(joystickRaf);
+    joystickRaf = 0;
+  }
+  joystickLastTs = 0;
+}
+
+function resetPanJoystick() {
+  joystickPointerId = null;
+  joystickVec = { nx: 0, ny: 0 };
+  stopJoystickLoop();
+  if (panJoystick) panJoystick.dataset.active = 'false';
+  if (panJoystickKnob) panJoystickKnob.style.transform = 'translate(0px, 0px)';
+}
+
+function stepJoystickPan(ts) {
+  if (joystickPointerId === null || currentZoom <= MIN_ZOOM) {
+    joystickRaf = 0;
+    joystickLastTs = 0;
+    return;
+  }
+  const dt = joystickLastTs ? Math.min(0.05, (ts - joystickLastTs) / 1000) : 0.016;
+  joystickLastTs = ts;
+  if (joystickVec.nx !== 0 || joystickVec.ny !== 0) {
+    canvasViewport.scrollLeft += joystickVec.nx * JOYSTICK_PAN_SPEED_PX_S * dt;
+    canvasViewport.scrollTop += joystickVec.ny * JOYSTICK_PAN_SPEED_PX_S * dt;
+  }
+  joystickRaf = requestAnimationFrame(stepJoystickPan);
+}
+
+function updateJoystickFromClient(clientX, clientY) {
+  if (!panJoystick || !panJoystickKnob) return;
+  const rect = panJoystick.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const res = computeJoystickVector(clientX - cx, clientY - cy, JOYSTICK_MAX_RADIUS, 3);
+  joystickVec = { nx: res.nx, ny: res.ny };
+  panJoystickKnob.style.transform = `translate(${res.knobX}px, ${res.knobY}px)`;
+}
+
+if (panJoystick) {
+  panJoystick.addEventListener('pointerenter', () => {
+    if (cursorOverCanvas) {
+      cursorOverCanvas = false;
+      clearHoverState();
+      updateCanvasCursor();
+    }
+  });
+
+  panJoystick.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    if (currentZoom <= MIN_ZOOM) return;
+    e.preventDefault();
+    e.stopPropagation();
+    joystickPointerId = e.pointerId;
+    panJoystick.dataset.active = 'true';
+    try {
+      panJoystick.setPointerCapture(e.pointerId);
+    } catch {
+      // Safe fallback
+    }
+    updateJoystickFromClient(e.clientX, e.clientY);
+    if (!joystickRaf) {
+      joystickLastTs = 0;
+      joystickRaf = requestAnimationFrame(stepJoystickPan);
+    }
+  });
+
+  panJoystick.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== joystickPointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    updateJoystickFromClient(e.clientX, e.clientY);
+  });
+
+  const finishJoystickDrag = (e) => {
+    if (e.pointerId !== joystickPointerId) return;
+    try {
+      panJoystick.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    resetPanJoystick();
+  };
+  panJoystick.addEventListener('pointerup', finishJoystickDrag);
+  panJoystick.addEventListener('pointercancel', finishJoystickDrag);
 }
 
 // Pressing the Zoom button morphs the button itself into a horizontal slider;
@@ -1334,8 +2477,17 @@ btnScreenshot.addEventListener('click', () => {
 const handleLayoutResize = () => {
   measureBaseCanvasSize();
   applyCanvasZoom(currentZoom, false);
+  symbolOverlay.sync();
+  syncCanvasRuler();
+  positionGridThemePopover();
 };
 window.addEventListener('resize', handleLayoutResize);
+if (canvasViewport) {
+  canvasViewport.addEventListener('scroll', () => {
+    syncCanvasRuler();
+    if (symbolOverlay.getSelectedId()) symbolOverlay.sync();
+  }, { passive: true });
+}
 window.addEventListener('orientationchange', () => {
   setTimeout(handleLayoutResize, 120);
 });
@@ -1343,6 +2495,7 @@ window.addEventListener('orientationchange', () => {
 // Connect socket immediately so joining is instantaneous
 measureBaseCanvasSize();
 applyCanvasZoom(MIN_ZOOM, false);
+syncCanvasRuler();
 connectWebSocket();
 updateBodyState();
 updateCanvasCursor();
