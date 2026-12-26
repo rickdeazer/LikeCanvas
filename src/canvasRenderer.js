@@ -46,13 +46,19 @@ function renderStrokePath(ctx, stroke) {
 
   ctx.beginPath();
   ctx.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length - 1; i++) {
-    const midX = (pts[i].x + pts[i + 1].x) * 0.5;
-    const midY = (pts[i].y + pts[i + 1].y) * 0.5;
-    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+  if (stroke.sharp) {
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+  } else {
+    for (let i = 1; i < pts.length - 1; i++) {
+      const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+      const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
   }
-  const last = pts[pts.length - 1];
-  ctx.lineTo(last.x, last.y);
   ctx.stroke();
   ctx.restore();
 }
@@ -188,6 +194,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   let currentHistory = [];
   let currentActive = new Map();
   let currentSymbols = [];
+  let highlightedStrokeId = null;
 
   function rebuildCommittedInk() {
     committedCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -203,6 +210,34 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     for (let i = 0; i < currentSymbols.length; i++) {
       drawSymbolOnCanvas(targetCtx, currentSymbols[i]);
     }
+  }
+
+  function renderHighlightedStrokeOutline(targetCtx) {
+    if (!highlightedStrokeId) return;
+    const stroke = currentHistory.find((item) => item && !item.opType && item.id === highlightedStrokeId);
+    if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of stroke.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const pad = Math.max(10, (stroke.size || 4) + 6);
+    targetCtx.save();
+    targetCtx.strokeStyle = '#0284C7';
+    targetCtx.lineWidth = 1.8;
+    targetCtx.setLineDash([6, 4]);
+    targetCtx.fillStyle = 'rgba(2, 132, 199, 0.06)';
+    targetCtx.beginPath();
+    targetCtx.roundRect(minX - pad, minY - pad, maxX - minX + pad * 2, maxY - minY + pad * 2, 10);
+    targetCtx.fill();
+    targetCtx.stroke();
+    targetCtx.restore();
   }
 
   function renderFrame() {
@@ -244,9 +279,17 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     // 3. Draw placed electronic symbols crisply on top of ink
     renderPlacedSymbols(ctx);
 
-    // 4. Draw live remote drawer cursor rings and name tags
+    // 4. Draw subtle highlight frame around a line/shape while moving via long-press
+    renderHighlightedStrokeOutline(ctx);
+
+    // 5. Draw live remote drawer cursor rings and name tags
     renderRemoteCursors(ctx, currentActive, getSelfId());
     frameDirty = false;
+  }
+
+  function setHighlightedStroke(id) {
+    highlightedStrokeId = id || null;
+    scheduleRender();
   }
 
   function scheduleRender() {
@@ -354,6 +397,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   return {
     setState,
     setSymbols,
+    setHighlightedStroke,
     notifyActiveChanged,
     appendCommittedStroke,
     invalidateCommitted,

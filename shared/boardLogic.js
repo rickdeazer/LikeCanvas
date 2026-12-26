@@ -183,14 +183,39 @@ export function appendPoints(state, strokeId, rawPoints) {
 }
 
 /**
- * Finalize an active stroke, pushing it to the shared history stack and clearing redo.
- * Idempotent: returns null if the stroke was already committed or doesn't exist.
+ * Discard an active stroke without committing it to history (used when long-press switches to move mode).
  */
-export function endStroke(state, strokeId) {
+export function discardActiveStroke(state, strokeId) {
+  return state.activeStrokes.delete(strokeId);
+}
+
+/**
+ * Finalize an active stroke, pushing it to the shared history stack and clearing redo.
+ * Optionally replaces points/sharp flags (for validated shape beautification on release).
+ * Idempotent: returns null if the stroke was already committed or doesn't exist.
+ * @param {any} state
+ * @param {string} strokeId
+ * @param {any} [overridePoints]
+ * @param {boolean} [sharp]
+ */
+export function endStroke(state, strokeId, overridePoints = null, sharp = false) {
   const stroke = state.activeStrokes.get(strokeId);
   if (!stroke) return null;
   state.activeStrokes.delete(strokeId);
   if (state.seenIds.has(stroke.id)) return null;
+
+  if (Array.isArray(overridePoints) && overridePoints.length >= 2) {
+    const clean = [];
+    const cap = Math.min(overridePoints.length, MAX_POINTS_PER_STROKE);
+    for (let i = 0; i < cap; i++) {
+      const pt = clampPoint(overridePoints[i]);
+      if (pt) clean.push(pt);
+    }
+    if (clean.length >= 2) {
+      stroke.points = clean;
+      stroke.sharp = Boolean(sharp);
+    }
+  }
 
   state.seenIds.add(stroke.id);
   state.history.push(stroke);
@@ -199,6 +224,54 @@ export function endStroke(state, strokeId) {
   if (state.history.length > MAX_HISTORY) {
     const evicted = state.history.shift();
     if (evicted) state.seenIds.delete(evicted.id);
+  }
+  return stroke;
+}
+
+/**
+ * Replace a committed stroke's points (used when long-press dragging a line/shape to move it).
+ * @param {any} state
+ * @param {string} strokeId
+ * @param {any} newPoints
+ * @param {boolean} [recordHistory]
+ * @param {any} [beforePoints]
+ */
+export function moveStrokePoints(state, strokeId, newPoints, recordHistory = true, beforePoints = null) {
+  const stroke = state.history.find((item) => item && !item.opType && item.id === strokeId);
+  if (!stroke || !Array.isArray(newPoints) || newPoints.length === 0) return null;
+
+  const clean = [];
+  const cap = Math.min(newPoints.length, MAX_POINTS_PER_STROKE);
+  for (let i = 0; i < cap; i++) {
+    const pt = clampPoint(newPoints[i]);
+    if (pt) clean.push(pt);
+  }
+  if (clean.length === 0) return null;
+
+  const before = Array.isArray(beforePoints) && beforePoints.length === clean.length
+    ? beforePoints.map((p) => clampPoint(p)).filter(Boolean)
+    : stroke.points.map((p) => ({ ...p }));
+
+  stroke.points = clean;
+
+  if (recordHistory) {
+    const changed =
+      before.length !== clean.length ||
+      before.some((p, idx) => p.x !== clean[idx].x || p.y !== clean[idx].y);
+    if (changed) {
+      state.history.push({
+        opType: 'stroke:move',
+        id: `op-smove-${strokeId}-${Date.now()}`,
+        strokeId,
+        beforePoints: before,
+        afterPoints: clean.map((p) => ({ ...p })),
+      });
+      state.redoStack = [];
+      if (state.history.length > MAX_HISTORY) {
+        const evicted = state.history.shift();
+        if (evicted && evicted.id) state.seenIds.delete(evicted.id);
+      }
+    }
   }
   return stroke;
 }
@@ -359,6 +432,11 @@ function applySymbolOpUndo(state, op) {
     if (!state.symbols.some((s) => s.id === op.before.id)) {
       state.symbols.push({ ...op.before });
     }
+  } else if (op.opType === 'stroke:move') {
+    const stroke = state.history.find((item) => item && !item.opType && item.id === op.strokeId);
+    if (stroke && Array.isArray(op.beforePoints)) {
+      stroke.points = op.beforePoints.map((p) => ({ ...p }));
+    }
   }
 }
 
@@ -372,6 +450,11 @@ function applySymbolOpRedo(state, op) {
     if (idx !== -1) state.symbols[idx] = { ...op.after };
   } else if (op.opType === 'symbol:delete') {
     state.symbols = state.symbols.filter((s) => s.id !== op.symbolId);
+  } else if (op.opType === 'stroke:move') {
+    const stroke = state.history.find((item) => item && !item.opType && item.id === op.strokeId);
+    if (stroke && Array.isArray(op.afterPoints)) {
+      stroke.points = op.afterPoints.map((p) => ({ ...p }));
+    }
   }
 }
 

@@ -11,7 +11,9 @@ import {
   validateStrokeStart,
   startStroke,
   appendPoints,
+  discardActiveStroke,
   endStroke,
+  moveStrokePoints,
   cancelActiveStrokesByAuthor,
   validateSymbolPayload,
   addSymbol,
@@ -141,11 +143,21 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'stroke:cancel': {
+        if (typeof message.id !== 'string') return;
+        const existing = boardState.activeStrokes.get(message.id);
+        if (!existing || existing.authorId !== client.id) return;
+        if (discardActiveStroke(boardState, message.id)) {
+          broadcast({ type: 'stroke:cancel', id: message.id }, client.id);
+        }
+        break;
+      }
+
       case 'stroke:end': {
         if (typeof message.id !== 'string') return;
         const existing = boardState.activeStrokes.get(message.id);
         if (!existing || existing.authorId !== client.id) return;
-        const committed = endStroke(boardState, message.id);
+        const committed = endStroke(boardState, message.id, message.points, message.sharp);
         if (!committed) return;
         broadcast({
           type: 'stroke:end',
@@ -154,6 +166,31 @@ wss.on('connection', (ws) => {
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,
         });
+        break;
+      }
+
+      case 'stroke:move': {
+        if (typeof message.id !== 'string') return;
+        const commit = message.commit !== false;
+        const moved = moveStrokePoints(
+          boardState,
+          message.id,
+          message.points,
+          commit,
+          message.beforePoints
+        );
+        if (!moved) return;
+        broadcast(
+          {
+            type: 'stroke:move',
+            id: moved.id,
+            points: moved.points,
+            commit,
+            canUndo: boardState.history.length > 0,
+            canRedo: boardState.redoStack.length > 0,
+          },
+          commit ? null : client.id
+        );
         break;
       }
 
@@ -206,10 +243,15 @@ wss.on('connection', (ws) => {
       case 'board:undo': {
         const undone = undoAction(boardState);
         if (!undone) return;
+        const isStrokeMove = undone.opType === 'stroke:move';
+        const isSymbolOp = undone.opType && !isStrokeMove;
         broadcast({
           type: 'board:undo',
           strokeId: undone.opType ? null : undone.id,
-          symbols: undone.opType ? boardState.symbols : null,
+          movedStroke: isStrokeMove
+            ? { id: undone.strokeId, points: undone.beforePoints }
+            : null,
+          symbols: isSymbolOp ? boardState.symbols : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,
@@ -220,10 +262,15 @@ wss.on('connection', (ws) => {
       case 'board:redo': {
         const redone = redoAction(boardState);
         if (!redone) return;
+        const isStrokeMove = redone.opType === 'stroke:move';
+        const isSymbolOp = redone.opType && !isStrokeMove;
         broadcast({
           type: 'board:redo',
           stroke: redone.opType ? null : redone,
-          symbols: redone.opType ? boardState.symbols : null,
+          movedStroke: isStrokeMove
+            ? { id: redone.strokeId, points: redone.afterPoints }
+            : null,
+          symbols: isSymbolOp ? boardState.symbols : null,
           byName: client.name,
           canUndo: boardState.history.length > 0,
           canRedo: boardState.redoStack.length > 0,

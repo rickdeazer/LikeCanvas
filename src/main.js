@@ -10,7 +10,9 @@ import {
   createBoardState,
   startStroke,
   appendPoints,
+  discardActiveStroke,
   endStroke,
+  moveStrokePoints,
   addSymbol,
   updateSymbol,
   deleteSymbol,
@@ -25,6 +27,7 @@ import {
   serializeSavedUser,
   parseSavedUser,
 } from '../shared/boardLogic.js';
+import { beautifyStrokePoints, hitTestStroke, getStrokeBounds } from '../shared/shapeSnap.js';
 import { DEFAULT_SYMBOL_COLOR } from '../shared/symbolsDef.js';
 import { createCanvasRenderer } from './canvasRenderer.js';
 import { createToolbar } from './toolbar.js';
@@ -89,6 +92,13 @@ appRoot.innerHTML = `
               class="canvas-surface block w-full h-full cursor-crosshair rounded-2xl"
               aria-label="Collaborative drawing canvas"
             ></canvas>
+            <div
+              id="local-cursor"
+              data-testid="local-cursor"
+              aria-hidden="true"
+              hidden
+              class="pointer-events-none absolute top-0 left-0 z-30 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center rounded-full"
+            ></div>
           </div>
         </div>
       </div>
@@ -154,6 +164,7 @@ const symbolsBackdrop = document.getElementById('symbols-backdrop');
 const canvasViewport = document.getElementById('canvas-viewport');
 const canvasFrame = document.getElementById('canvas-frame');
 const canvasEl = document.getElementById('board-canvas');
+const localCursorEl = document.getElementById('local-cursor');
 const drawingPopup = document.getElementById('drawing-popup');
 const drawingPopupDot = document.getElementById('drawing-popup-dot');
 const drawingPopupText = document.getElementById('drawing-popup-text');
@@ -187,6 +198,19 @@ let activeLocalStrokeId = null;
 let pendingSendPoints = [];
 let flushPointsRaf = 0;
 let popupHideTimer = 0;
+
+// Long-press stroke moving state (cancels immediately on movement >= 7px so drawing over lines always works)
+const LONG_PRESS_MS = 380;
+const LONG_PRESS_MOVE_TOL_PX = 7;
+let longPressTimer = 0;
+let longPressCandidate = null;
+let movingStroke = null;
+let moveSendRaf = 0;
+
+// High-contrast PC mouse cursor state
+let cursorOverCanvas = false;
+let cursorLogicalPt = null;
+let lastPointerType = 'mouse';
 
 // WebSocket state
 let ws = null;
@@ -224,11 +248,62 @@ function getPenPreset() {
 }
 
 function updateCanvasCursor() {
-  if (activeTool === 'eraser') {
+  if (movingStroke) {
+    canvasEl.style.cursor = 'grabbing';
+  } else if (cursorOverCanvas && lastPointerType === 'mouse' && joined) {
+    canvasEl.style.cursor = 'none';
+  } else if (activeTool === 'eraser') {
     canvasEl.style.cursor = 'cell';
   } else {
     canvasEl.style.cursor = 'crosshair';
   }
+  updateLocalCursorVisual();
+}
+
+function updateLocalCursorVisual() {
+  if (!localCursorEl) return;
+  if (!cursorOverCanvas || lastPointerType !== 'mouse' || !joined || !cursorLogicalPt) {
+    localCursorEl.hidden = true;
+    return;
+  }
+
+  localCursorEl.hidden = false;
+  localCursorEl.style.left = `${(cursorLogicalPt.x / CANVAS_WIDTH) * 100}%`;
+  localCursorEl.style.top = `${(cursorLogicalPt.y / CANVAS_HEIGHT) * 100}%`;
+
+  const scale = canvasFrame.clientWidth > 0 ? canvasFrame.clientWidth / CANVAS_WIDTH : 1;
+
+  if (movingStroke) {
+    localCursorEl.style.width = '28px';
+    localCursorEl.style.height = '28px';
+    localCursorEl.style.backgroundColor = 'rgba(2, 132, 199, 0.14)';
+    localCursorEl.style.border = '2px solid #0284C7';
+    localCursorEl.style.boxShadow = '0 0 0 2px rgba(255,255,255,0.92), 0 2px 6px rgba(15,23,42,0.22)';
+    localCursorEl.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0284C7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg>`;
+    return;
+  }
+
+  if (activeTool === 'eraser') {
+    const px = Math.max(18, Math.round(ERASER_SIZE * scale));
+    localCursorEl.style.width = `${px}px`;
+    localCursorEl.style.height = `${px}px`;
+    localCursorEl.style.backgroundColor = 'rgba(255, 255, 255, 0.65)';
+    localCursorEl.style.border = '2px solid #0F172A';
+    localCursorEl.style.boxShadow = 'inset 0 0 0 1.5px rgba(255,255,255,0.95), 0 0 0 1.5px rgba(255,255,255,0.9), 0 2px 6px rgba(15,23,42,0.18)';
+    localCursorEl.innerHTML = '';
+    return;
+  }
+
+  const preset = getPenPreset();
+  const dotPx = Math.max(6, Math.round(preset.size * scale));
+  const ringPx = Math.max(22, dotPx + 12);
+  const dotOpacity = preset.opacity ?? 1;
+  localCursorEl.style.width = `${ringPx}px`;
+  localCursorEl.style.height = `${ringPx}px`;
+  localCursorEl.style.backgroundColor = 'rgba(255, 255, 255, 0.45)';
+  localCursorEl.style.border = '1.8px solid #0F172A';
+  localCursorEl.style.boxShadow = '0 0 0 2px rgba(255,255,255,0.94), 0 2px 6px rgba(15,23,42,0.22)';
+  localCursorEl.innerHTML = `<span style="position:relative;display:block;width:${dotPx}px;height:${dotPx}px;border-radius:9999px;background:${activeColor};opacity:${dotOpacity};box-shadow:0 0 0 1px rgba(255,255,255,0.85);"></span><span style="position:absolute;top:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;bottom:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;left:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;right:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span>`;
 }
 
 function updateToolbarState() {
@@ -253,6 +328,7 @@ function updateBodyState() {
   document.body.dataset.canUndo = String(canUndo);
   document.body.dataset.canRedo = String(canRedo);
   document.body.dataset.zoom = String(zoomToPercent(currentZoom));
+  document.body.dataset.movingStroke = movingStroke ? movingStroke.strokeId : '';
 }
 
 let popupClearTimer = 0;
@@ -374,6 +450,16 @@ function handleServerMessage(msg) {
       break;
     }
 
+    case 'stroke:cancel': {
+      if (!msg.id) break;
+      if (boardState.activeStrokes.delete(msg.id)) {
+        renderer.notifyActiveChanged();
+        updateDrawingPopup();
+        updateBodyState();
+      }
+      break;
+    }
+
     case 'stroke:end': {
       const strokeId = msg.id;
       const serverStroke = msg.stroke;
@@ -390,6 +476,22 @@ function handleServerMessage(msg) {
       updateToolbarState();
       updateDrawingPopup();
       updateBodyState();
+      break;
+    }
+
+    case 'stroke:move': {
+      if (msg.id && Array.isArray(msg.points)) {
+        if (!movingStroke || movingStroke.strokeId !== msg.id) {
+          moveStrokePoints(boardState, msg.id, msg.points, false);
+          renderer.invalidateCommitted();
+        }
+      }
+      if (msg.commit) {
+        canUndo = Boolean(msg.canUndo);
+        canRedo = Boolean(msg.canRedo);
+        updateToolbarState();
+        updateBodyState();
+      }
       break;
     }
 
@@ -436,7 +538,10 @@ function handleServerMessage(msg) {
     }
 
     case 'board:undo': {
-      if (Array.isArray(msg.symbols)) {
+      if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
+        moveStrokePoints(boardState, msg.movedStroke.id, msg.movedStroke.points, false);
+        renderer.invalidateCommitted();
+      } else if (Array.isArray(msg.symbols)) {
         boardState.symbols = msg.symbols;
         renderer.setSymbols(boardState.symbols);
         symbolOverlay.sync();
@@ -459,7 +564,10 @@ function handleServerMessage(msg) {
     }
 
     case 'board:redo': {
-      if (Array.isArray(msg.symbols)) {
+      if (msg.movedStroke && msg.movedStroke.id && Array.isArray(msg.movedStroke.points)) {
+        moveStrokePoints(boardState, msg.movedStroke.id, msg.movedStroke.points, false);
+        renderer.invalidateCommitted();
+      } else if (Array.isArray(msg.symbols)) {
         boardState.symbols = msg.symbols;
         renderer.setSymbols(boardState.symbols);
         symbolOverlay.sync();
@@ -577,14 +685,42 @@ function beginStrokeAt(pointerId, pt) {
   });
 }
 
+function clearLongPressTimer() {
+  if (longPressTimer) {
+    clearTimeout(longPressTimer);
+    longPressTimer = 0;
+  }
+}
+
+function flushMoveStrokeSend() {
+  moveSendRaf = 0;
+  if (!movingStroke) return;
+  sendWs({
+    type: 'stroke:move',
+    id: movingStroke.strokeId,
+    points: movingStroke.currentPoints,
+    commit: false,
+  });
+}
+
 function onPointerDown(e) {
   if (!joined) return;
   if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
   if (activePointerId !== null || pendingSymbolTap !== null) return;
 
+  lastPointerType = e.pointerType || 'mouse';
   toolbar.closePopovers();
   const pt = renderer.clientToLogical(e.clientX, e.clientY);
   if (!pt) return;
+
+  if (lastPointerType === 'mouse') {
+    cursorOverCanvas = true;
+    cursorLogicalPt = pt;
+    updateCanvasCursor();
+  } else {
+    cursorOverCanvas = false;
+    updateLocalCursorVisual();
+  }
 
   e.preventDefault();
   try {
@@ -606,13 +742,85 @@ function onPointerDown(e) {
   }
 
   beginStrokeAt(e.pointerId, pt);
+
+  // If pressing on an existing drawn stroke with pen, arm long-press move mode.
+  // Moving >= 7px before 380ms cancels immediately so drawing over existing ink is never blocked.
+  if (activeTool === 'pen') {
+    const hitLine = hitTestStroke(boardState.history, pt, 10);
+    if (hitLine && Array.isArray(hitLine.points) && hitLine.points.length > 0) {
+      const candidate = {
+        pointerId: e.pointerId,
+        strokeId: hitLine.id,
+        startPt: pt,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        beforePoints: hitLine.points.map((p) => ({ ...p })),
+      };
+      longPressCandidate = candidate;
+      clearLongPressTimer();
+      longPressTimer = setTimeout(() => {
+        longPressTimer = 0;
+        if (
+          !longPressCandidate ||
+          longPressCandidate.pointerId !== candidate.pointerId ||
+          activePointerId !== candidate.pointerId
+        ) {
+          return;
+        }
+
+        // Switch cleanly from dot-drawing to moving the target stroke
+        const tempStrokeId = activeLocalStrokeId;
+        if (flushPointsRaf) {
+          cancelAnimationFrame(flushPointsRaf);
+          flushPointsRaf = 0;
+        }
+        pendingSendPoints = [];
+        if (tempStrokeId) {
+          discardActiveStroke(boardState, tempStrokeId);
+          sendWs({ type: 'stroke:cancel', id: tempStrokeId });
+          activeLocalStrokeId = null;
+        }
+
+        movingStroke = {
+          pointerId: candidate.pointerId,
+          strokeId: candidate.strokeId,
+          startPt: candidate.startPt,
+          beforePoints: candidate.beforePoints,
+          currentPoints: candidate.beforePoints.map((p) => ({ ...p })),
+          moved: false,
+        };
+        longPressCandidate = null;
+        renderer.setHighlightedStroke(movingStroke.strokeId);
+        renderer.notifyActiveChanged();
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(15);
+        }
+        updateCanvasCursor();
+        updateDrawingPopup();
+        updateBodyState();
+      }, LONG_PRESS_MS);
+    }
+  }
 }
 
 function onPointerMove(e) {
+  lastPointerType = e.pointerType || 'mouse';
+  const pt = renderer.clientToLogical(e.clientX, e.clientY);
+
+  if (lastPointerType === 'mouse' && pt && joined) {
+    const entered = !cursorOverCanvas;
+    cursorOverCanvas = true;
+    cursorLogicalPt = pt;
+    if (entered) {
+      updateCanvasCursor();
+    } else {
+      updateLocalCursorVisual();
+    }
+  }
+
   if (!joined) return;
 
   if (pendingSymbolTap && e.pointerId === pendingSymbolTap.pointerId) {
-    const pt = renderer.clientToLogical(e.clientX, e.clientY);
     if (pt && Math.hypot(pt.x - pendingSymbolTap.startPt.x, pt.y - pendingSymbolTap.startPt.y) >= 6) {
       const startPt = pendingSymbolTap.startPt;
       pendingSymbolTap = null;
@@ -623,15 +831,53 @@ function onPointerMove(e) {
     return;
   }
 
+  if (movingStroke && e.pointerId === movingStroke.pointerId && pt) {
+    e.preventDefault();
+    const rawDx = pt.x - movingStroke.startPt.x;
+    const rawDy = pt.y - movingStroke.startPt.y;
+    const bounds = getStrokeBounds(movingStroke.beforePoints);
+    let dx = rawDx;
+    let dy = rawDy;
+    if (bounds) {
+      dx = Math.max(-bounds.minX, Math.min(CANVAS_WIDTH - bounds.maxX, rawDx));
+      dy = Math.max(-bounds.minY, Math.min(CANVAS_HEIGHT - bounds.maxY, rawDy));
+    }
+    const shifted = movingStroke.beforePoints.map((p) => ({
+      x: Math.round((p.x + dx) * 10) / 10,
+      y: Math.round((p.y + dy) * 10) / 10,
+    }));
+    movingStroke.currentPoints = shifted;
+    movingStroke.moved = true;
+    moveStrokePoints(boardState, movingStroke.strokeId, shifted, false);
+    renderer.invalidateCommitted();
+    if (!moveSendRaf) {
+      moveSendRaf = requestAnimationFrame(flushMoveStrokeSend);
+    }
+    return;
+  }
+
+  if (longPressCandidate && e.pointerId === longPressCandidate.pointerId) {
+    const moveDist = Math.hypot(
+      e.clientX - longPressCandidate.startClientX,
+      e.clientY - longPressCandidate.startClientY
+    );
+    if (moveDist >= LONG_PRESS_MOVE_TOL_PX) {
+      clearLongPressTimer();
+      longPressCandidate = null;
+    }
+  }
+
   if (e.pointerId !== activePointerId || !activeLocalStrokeId) return;
   e.preventDefault();
 
   // Capture coalesced high-frequency events for ultra-smooth video-like curves
-  const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+  // (fall back to [e] when a browser/synthetic event returns an empty coalesced list)
+  const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
+  const events = coalesced && coalesced.length > 0 ? coalesced : [e];
   const logicalPoints = [];
   for (let i = 0; i < events.length; i++) {
-    const pt = renderer.clientToLogical(events[i].clientX, events[i].clientY);
-    if (pt) logicalPoints.push(pt);
+    const evtPt = renderer.clientToLogical(events[i].clientX, events[i].clientY);
+    if (evtPt) logicalPoints.push(evtPt);
   }
   if (logicalPoints.length === 0) return;
 
@@ -647,6 +893,50 @@ function onPointerMove(e) {
 }
 
 function finishLocalStroke(e) {
+  if (longPressCandidate && e.pointerId === longPressCandidate.pointerId) {
+    clearLongPressTimer();
+    longPressCandidate = null;
+  }
+
+  if (movingStroke && e.pointerId === movingStroke.pointerId) {
+    if (moveSendRaf) {
+      cancelAnimationFrame(moveSendRaf);
+      moveSendRaf = 0;
+    }
+    try {
+      canvasEl.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (movingStroke.moved) {
+      moveStrokePoints(
+        boardState,
+        movingStroke.strokeId,
+        movingStroke.currentPoints,
+        true,
+        movingStroke.beforePoints
+      );
+      sendWs({
+        type: 'stroke:move',
+        id: movingStroke.strokeId,
+        points: movingStroke.currentPoints,
+        beforePoints: movingStroke.beforePoints,
+        commit: true,
+      });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+    }
+    movingStroke = null;
+    activePointerId = null;
+    renderer.setHighlightedStroke(null);
+    renderer.invalidateCommitted();
+    updateCanvasCursor();
+    updateToolbarState();
+    updateDrawingPopup();
+    updateBodyState();
+    return;
+  }
+
   if (pendingSymbolTap && e.pointerId === pendingSymbolTap.pointerId) {
     const symId = pendingSymbolTap.symbolId;
     pendingSymbolTap = null;
@@ -680,9 +970,25 @@ function finishLocalStroke(e) {
     // Ignore
   }
 
-  const committed = endStroke(boardState, strokeId);
+  // Smart auto-beautify on release for pen strokes (circles, straight lines, high-probability right angles)
+  const activeStroke = boardState.activeStrokes.get(strokeId);
+  let overridePoints = null;
+  let sharp = false;
+  if (activeStroke && activeStroke.tool === 'pen') {
+    const beautified = beautifyStrokePoints(activeStroke.points);
+    if (beautified) {
+      overridePoints = beautified.points;
+      sharp = beautified.sharp;
+    }
+  }
+
+  const committed = endStroke(boardState, strokeId, overridePoints, sharp);
   if (committed) {
-    renderer.appendCommittedStroke(committed);
+    if (overridePoints) {
+      renderer.invalidateCommitted();
+    } else {
+      renderer.appendCommittedStroke(committed);
+    }
     canUndo = boardState.history.length > 0;
     canRedo = false;
   }
@@ -690,7 +996,11 @@ function finishLocalStroke(e) {
   activePointerId = null;
   activeLocalStrokeId = null;
 
-  sendWs({ type: 'stroke:end', id: strokeId });
+  if (overridePoints) {
+    sendWs({ type: 'stroke:end', id: strokeId, points: overridePoints, sharp });
+  } else {
+    sendWs({ type: 'stroke:end', id: strokeId });
+  }
   updateToolbarState();
   updateDrawingPopup();
   updateBodyState();
@@ -700,6 +1010,20 @@ canvasEl.addEventListener('pointerdown', onPointerDown);
 canvasEl.addEventListener('pointermove', onPointerMove);
 canvasEl.addEventListener('pointerup', finishLocalStroke);
 canvasEl.addEventListener('pointercancel', finishLocalStroke);
+canvasEl.addEventListener('pointerenter', (e) => {
+  lastPointerType = e.pointerType || 'mouse';
+  if (lastPointerType === 'mouse' && joined) {
+    cursorOverCanvas = true;
+    cursorLogicalPt = renderer.clientToLogical(e.clientX, e.clientY);
+    updateCanvasCursor();
+  }
+});
+canvasEl.addEventListener('pointerleave', (e) => {
+  if ((e.pointerType || 'mouse') === 'mouse' && !movingStroke && activePointerId === null) {
+    cursorOverCanvas = false;
+    updateCanvasCursor();
+  }
+});
 
 // Keyboard shortcuts for Undo / Redo / Delete selected symbol / Escape deselect
 window.addEventListener('keydown', (e) => {
@@ -872,6 +1196,7 @@ function applyCanvasZoom(nextZoom, preserveCenter = true) {
   canvasFrame.style.width = `${Math.round(baseCanvasW * clamped)}px`;
   canvasFrame.style.height = `${Math.round(baseCanvasH * clamped)}px`;
   updateZoomButtonVisual(clamped);
+  updateLocalCursorVisual();
   updateBodyState();
 
   if (preserveCenter && clamped > 1) {
