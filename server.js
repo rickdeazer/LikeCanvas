@@ -8,6 +8,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   createBoardState,
   normalizeName,
+  normalizeRoomCode,
+  generateRoomCode,
   validateStrokeStart,
   startStroke,
   appendPoints,
@@ -37,9 +39,25 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 128 });
 
-const boardState = createBoardState();
-/** @type {Map<string, { id: string, name: string, ws: WebSocket, joined: boolean, isAlive: boolean }>} */
+/** @type {Map<string, { code: string, boardState: ReturnType<typeof createBoardState>, clients: Map<string, any>, createdAt: number, lastActiveAt: number }>} */
+const rooms = new Map();
+/** @type {Map<string, { id: string, name: string, ws: WebSocket, joined: boolean, isAlive: boolean, roomCode: string | null, room: any }>} */
 const clients = new Map();
+
+function getOrCreateRoom(code) {
+  let room = rooms.get(code);
+  if (!room) {
+    room = {
+      code,
+      boardState: createBoardState(),
+      clients: new Map(),
+      createdAt: Date.now(),
+      lastActiveAt: Date.now(),
+    };
+    rooms.set(code, room);
+  }
+  return room;
+}
 
 function sendJson(ws, payload) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -47,9 +65,10 @@ function sendJson(ws, payload) {
   }
 }
 
-function broadcast(payload, excludeClientId = null) {
+function broadcastToRoom(room, payload, excludeClientId = null) {
+  if (!room) return;
   const encoded = JSON.stringify(payload);
-  for (const [id, client] of clients.entries()) {
+  for (const [id, client] of room.clients.entries()) {
     if (excludeClientId && id === excludeClientId) continue;
     if (client.joined && client.ws.readyState === WebSocket.OPEN) {
       client.ws.send(encoded);
@@ -57,9 +76,10 @@ function broadcast(payload, excludeClientId = null) {
   }
 }
 
-function getUserList() {
+function getUserList(room) {
   const list = [];
-  for (const client of clients.values()) {
+  if (!room) return list;
+  for (const client of room.clients.values()) {
     if (client.joined) {
       list.push({ id: client.id, name: client.name });
     }
@@ -67,19 +87,44 @@ function getUserList() {
   return list;
 }
 
-function broadcastUsers() {
-  const users = getUserList();
-  broadcast({ type: 'users:update', users });
+function broadcastUsers(room) {
+  if (!room) return;
+  broadcastToRoom(room, { type: 'users:update', users: getUserList(room) });
 }
 
 function sendBoardState(client) {
+  const room = client.room;
+  if (!room) return;
   sendJson(client.ws, {
     type: 'board:init',
     selfId: client.id,
     selfName: client.name,
-    users: getUserList(),
-    state: getSerializableState(boardState),
+    roomCode: room.code,
+    users: getUserList(room),
+    state: getSerializableState(room.boardState),
   });
+}
+
+function detachClientFromRoom(client) {
+  const prevRoom = client.room;
+  if (!prevRoom) return;
+  const committed = cancelActiveStrokesByAuthor(prevRoom.boardState, client.id);
+  prevRoom.clients.delete(client.id);
+  prevRoom.lastActiveAt = Date.now();
+  for (const stroke of committed) {
+    broadcastToRoom(prevRoom, {
+      type: 'stroke:end',
+      id: stroke.id,
+      stroke,
+      canUndo: prevRoom.boardState.history.length > 0,
+      canRedo: prevRoom.boardState.redoStack.length > 0,
+    });
+  }
+  if (client.joined) {
+    broadcastUsers(prevRoom);
+  }
+  client.room = null;
+  client.roomCode = null;
 }
 
 wss.on('connection', (ws) => {
@@ -90,6 +135,8 @@ wss.on('connection', (ws) => {
     ws,
     joined: false,
     isAlive: true,
+    roomCode: null,
+    room: null,
   };
   clients.set(clientId, client);
 
@@ -112,17 +159,34 @@ wss.on('connection', (ws) => {
         sendJson(ws, { type: 'error', message: check.error });
         return;
       }
+      const roomCheck = normalizeRoomCode(message.roomCode || '10000');
+      if (!roomCheck.ok) {
+        sendJson(ws, { type: 'error', message: roomCheck.error });
+        return;
+      }
+      if (client.room && client.roomCode !== roomCheck.code) {
+        detachClientFromRoom(client);
+      }
+      const room = getOrCreateRoom(roomCheck.code);
       client.name = check.name;
       client.joined = true;
+      client.roomCode = room.code;
+      client.room = room;
+      room.clients.set(client.id, client);
+      room.lastActiveAt = Date.now();
       sendBoardState(client);
-      broadcastUsers();
+      broadcastUsers(room);
       return;
     }
 
-    if (!client.joined) {
-      sendJson(ws, { type: 'error', message: 'Please enter your name first.' });
+    if (!client.joined || !client.room) {
+      sendJson(ws, { type: 'error', message: 'Please enter your name and room code first.' });
       return;
     }
+
+    const room = client.room;
+    const boardState = room.boardState;
+    room.lastActiveAt = Date.now();
 
     switch (message.type) {
       case 'stroke:start': {
@@ -130,7 +194,7 @@ wss.on('connection', (ws) => {
         if (!stroke) return;
         const { added } = startStroke(boardState, stroke);
         if (!added) return;
-        broadcast({ type: 'stroke:start', stroke }, client.id);
+        broadcastToRoom(room, { type: 'stroke:start', stroke }, client.id);
         break;
       }
 
@@ -140,7 +204,8 @@ wss.on('connection', (ws) => {
         if (!existing || existing.authorId !== client.id) return;
         const accepted = appendPoints(boardState, message.id, message.points);
         if (accepted.length === 0) return;
-        broadcast(
+        broadcastToRoom(
+          room,
           { type: 'stroke:points', id: message.id, points: accepted },
           client.id
         );
@@ -152,7 +217,7 @@ wss.on('connection', (ws) => {
         const existing = boardState.activeStrokes.get(message.id);
         if (!existing || existing.authorId !== client.id) return;
         if (discardActiveStroke(boardState, message.id)) {
-          broadcast({ type: 'stroke:cancel', id: message.id }, client.id);
+          broadcastToRoom(room, { type: 'stroke:cancel', id: message.id }, client.id);
         }
         break;
       }
@@ -163,7 +228,7 @@ wss.on('connection', (ws) => {
         if (!existing || existing.authorId !== client.id) return;
         const committed = endStroke(boardState, message.id, message.points, message.sharp);
         if (!committed) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'stroke:end',
           id: committed.id,
           stroke: committed,
@@ -184,7 +249,8 @@ wss.on('connection', (ws) => {
           message.beforePoints
         );
         if (!moved) return;
-        broadcast(
+        broadcastToRoom(
+          room,
           {
             type: 'stroke:move',
             id: moved.id,
@@ -211,7 +277,7 @@ wss.on('connection', (ws) => {
           true
         );
         if (!updated) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'stroke:update',
           id: updated.id,
           color: updated.color,
@@ -227,7 +293,7 @@ wss.on('connection', (ws) => {
         if (typeof message.id !== 'string') return;
         const removed = deleteStroke(boardState, message.id, true);
         if (!removed) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'stroke:delete',
           id: removed.id,
           canUndo: boardState.history.length > 0,
@@ -241,7 +307,7 @@ wss.on('connection', (ws) => {
         if (!symbol) return;
         const added = addSymbol(boardState, symbol, true);
         if (!added) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'symbol:add',
           symbol,
           canUndo: boardState.history.length > 0,
@@ -256,7 +322,8 @@ wss.on('connection', (ws) => {
         const beforeSnap = message.before ? validateSymbolPayload(message.before, client.name, client.id) : null;
         const updated = updateSymbol(boardState, message.id, message.patch || {}, commit, beforeSnap);
         if (!updated) return;
-        broadcast(
+        broadcastToRoom(
+          room,
           {
             type: 'symbol:update',
             symbol: updated,
@@ -273,7 +340,7 @@ wss.on('connection', (ws) => {
         if (typeof message.id !== 'string') return;
         const removed = deleteSymbol(boardState, message.id, true);
         if (!removed) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'symbol:delete',
           id: removed.id,
           canUndo: boardState.history.length > 0,
@@ -285,7 +352,7 @@ wss.on('connection', (ws) => {
       case 'board:clear': {
         const cleared = clearBoard(boardState, true);
         if (!cleared) return;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'board:clear',
           state: getSerializableState(boardState),
           byName: client.name,
@@ -301,7 +368,7 @@ wss.on('connection', (ws) => {
         const isStrokeUpdate = undone.opType === 'stroke:update';
         const isStrokeDelete = undone.opType === 'stroke:delete';
         const isSymbolOp = undone.opType && !isBoardClear && !isStrokeMove && !isStrokeUpdate && !isStrokeDelete;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'board:undo',
           strokeId: undone.opType ? null : undone.id,
           movedStroke: isStrokeMove
@@ -332,7 +399,7 @@ wss.on('connection', (ws) => {
         const isStrokeUpdate = redone.opType === 'stroke:update';
         const isStrokeDelete = redone.opType === 'stroke:delete';
         const isSymbolOp = redone.opType && !isBoardClear && !isStrokeMove && !isStrokeUpdate && !isStrokeDelete;
-        broadcast({
+        broadcastToRoom(room, {
           type: 'board:redo',
           stroke: redone.opType ? null : redone,
           movedStroke: isStrokeMove
@@ -364,20 +431,8 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    const committed = cancelActiveStrokesByAuthor(boardState, clientId);
+    detachClientFromRoom(client);
     clients.delete(clientId);
-    for (const stroke of committed) {
-      broadcast({
-        type: 'stroke:end',
-        id: stroke.id,
-        stroke,
-        canUndo: boardState.history.length > 0,
-        canRedo: boardState.redoStack.length > 0,
-      });
-    }
-    if (client.joined) {
-      broadcastUsers();
-    }
   });
 
   ws.on('error', () => {
@@ -401,8 +456,18 @@ wss.on('close', () => {
   clearInterval(heartbeatInterval);
 });
 
+app.post('/api/rooms', (_req, res) => {
+  const code = generateRoomCode(rooms.keys(), () => crypto.randomInt(0, 1_000_000) / 1_000_000);
+  getOrCreateRoom(code);
+  res.json({ ok: true, code });
+});
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, users: getUserList().length });
+  let activeUsers = 0;
+  for (const room of rooms.values()) {
+    activeUsers += getUserList(room).length;
+  }
+  res.json({ ok: true, rooms: rooms.size, users: activeUsers });
 });
 
 async function startServer() {

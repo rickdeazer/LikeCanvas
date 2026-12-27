@@ -2,11 +2,31 @@ import { CANVAS_WIDTH, CANVAS_HEIGHT, GRID_SPACING } from '../shared/boardLogic.
 import { drawSymbolOnCanvas } from '../shared/symbolsDef.js';
 import { getEditableVertices } from '../shared/shapeSnap.js';
 
+function hexLuminance(hex) {
+  if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return 1;
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function isDarkHex(hex) {
+  return hexLuminance(hex) < 0.45;
+}
+
+function resolveStrokeColorForBg(color, darkBg) {
+  const c = color || '#111827';
+  if (darkBg && hexLuminance(c) < 0.16) {
+    return '#F8FAFC';
+  }
+  return c;
+}
+
 /**
  * Draw a smooth stroke onto a 2D context using quadratic Bézier midpoints.
  * Preserves crisp visibility on dots, short flicks, and continuous curves.
  */
-function renderStrokePath(ctx, stroke) {
+function renderStrokePath(ctx, stroke, darkBg = false) {
   const pts = stroke.points;
   if (!pts || pts.length === 0) return;
 
@@ -21,10 +41,11 @@ function renderStrokePath(ctx, stroke) {
     ctx.strokeStyle = 'rgba(0,0,0,1)';
     ctx.fillStyle = 'rgba(0,0,0,1)';
   } else {
+    const drawColor = resolveStrokeColorForBg(stroke.color, darkBg);
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = typeof stroke.opacity === 'number' ? stroke.opacity : 1;
-    ctx.strokeStyle = stroke.color;
-    ctx.fillStyle = stroke.color;
+    ctx.strokeStyle = drawColor;
+    ctx.fillStyle = drawColor;
   }
 
   if (pts.length === 1) {
@@ -62,15 +83,6 @@ function renderStrokePath(ctx, stroke) {
   }
   ctx.stroke();
   ctx.restore();
-}
-
-function isDarkHex(hex) {
-  if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return false;
-  const r = parseInt(hex.slice(1, 3), 16) / 255;
-  const g = parseInt(hex.slice(3, 5), 16) / 255;
-  const b = parseInt(hex.slice(5, 7), 16) / 255;
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return luminance < 0.45;
 }
 
 /**
@@ -132,14 +144,14 @@ function renderGridBackground(ctx, { gridStyle = 'dotted', canvasBg = '#FFFFFF' 
 /**
  * Draw subtle remote live cursor rings with name tags so remote drawing feels like live video.
  */
-function renderRemoteCursors(ctx, activeStrokes, selfId) {
+function renderRemoteCursors(ctx, activeStrokes, selfId, darkBg = false) {
   for (const stroke of activeStrokes.values()) {
     if (stroke.authorId === selfId) continue;
     const pts = stroke.points;
     if (!pts || pts.length === 0) continue;
     const tip = pts[pts.length - 1];
     const isEraser = stroke.tool === 'eraser';
-    const accent = isEraser ? '#64748B' : stroke.color || '#111827';
+    const accent = isEraser ? '#64748B' : resolveStrokeColorForBg(stroke.color || '#111827', darkBg);
 
     ctx.save();
     // Outer ring at active tip
@@ -229,11 +241,12 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   let activeHandleIndex = -1;
 
   function rebuildCommittedInk() {
+    const darkBg = isDarkHex(bgOptions.canvasBg);
     committedCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     for (let i = 0; i < currentHistory.length; i++) {
       const item = currentHistory[i];
       if (!item || item.opType) continue;
-      renderStrokePath(committedCtx, item);
+      renderStrokePath(committedCtx, item, darkBg);
     }
     committedDirty = false;
   }
@@ -367,18 +380,19 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     // 2b. Subtle hover glow directly under the stroke being hovered
     renderHoveredStrokeGlow(ctx);
 
+    const darkBg = isDarkHex(bgOptions.canvasBg);
     if (currentActive.size === 0) {
       ctx.drawImage(committedInk, 0, 0);
     } else if (!hasActiveEraser) {
       ctx.drawImage(committedInk, 0, 0);
       for (const stroke of currentActive.values()) {
-        renderStrokePath(ctx, stroke);
+        renderStrokePath(ctx, stroke, darkBg);
       }
     } else {
       liveCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
       liveCtx.drawImage(committedInk, 0, 0);
       for (const stroke of currentActive.values()) {
-        renderStrokePath(liveCtx, stroke);
+        renderStrokePath(liveCtx, stroke, darkBg);
       }
       ctx.drawImage(liveInk, 0, 0);
     }
@@ -390,7 +404,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
     renderSelectedStrokeOverlay(ctx);
 
     // 5. Draw live remote drawer cursor rings and name tags
-    renderRemoteCursors(ctx, currentActive, getSelfId());
+    renderRemoteCursors(ctx, currentActive, getSelfId(), darkBg);
     frameDirty = false;
   }
 
@@ -447,7 +461,7 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
 
   function appendCommittedStroke(stroke) {
     if (!committedDirty) {
-      renderStrokePath(committedCtx, stroke);
+      renderStrokePath(committedCtx, stroke, isDarkHex(bgOptions.canvasBg));
     }
     scheduleRender();
   }
@@ -492,18 +506,19 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
       }
     }
 
+    const darkBg = isDarkHex(bgOptions.canvasBg);
     if (currentActive.size === 0) {
       outCtx.drawImage(committedInk, 0, 0);
     } else if (!hasActiveEraser) {
       outCtx.drawImage(committedInk, 0, 0);
       for (const stroke of currentActive.values()) {
-        renderStrokePath(outCtx, stroke);
+        renderStrokePath(outCtx, stroke, darkBg);
       }
     } else {
       liveCtx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
       liveCtx.drawImage(committedInk, 0, 0);
       for (const stroke of currentActive.values()) {
-        renderStrokePath(liveCtx, stroke);
+        renderStrokePath(liveCtx, stroke, darkBg);
       }
       outCtx.drawImage(liveInk, 0, 0);
     }
@@ -521,10 +536,15 @@ export function createCanvasRenderer(canvasEl, getSelfId) {
   }
 
   function setBackgroundOptions(next = {}) {
+    const prevDark = isDarkHex(bgOptions.canvasBg);
     bgOptions = {
       gridStyle: next.gridStyle === 'plain' || next.gridStyle === 'lines' ? next.gridStyle : 'dotted',
       canvasBg: typeof next.canvasBg === 'string' && /^#[0-9a-fA-F]{6}$/.test(next.canvasBg) ? next.canvasBg : '#FFFFFF',
     };
+    const nextDark = isDarkHex(bgOptions.canvasBg);
+    if (prevDark !== nextDark) {
+      committedDirty = true;
+    }
     renderGridBackground(gridCtx, bgOptions);
     scheduleRender();
   }

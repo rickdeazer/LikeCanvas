@@ -407,6 +407,12 @@ export function createSymbolOverlay(frameEl, { clientToLogical, getSymbol, onLiv
   box.addEventListener('pointerup', endDrag);
   box.addEventListener('pointercancel', endDrag);
 
+  document.addEventListener('pointerdown', (e) => {
+    if (!selectedId || dragState) return;
+    if (overlay.contains(e.target) || actionBar.contains(e.target)) return;
+    select(null);
+  });
+
   return {
     select,
     getSelectedId: () => selectedId,

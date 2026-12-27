@@ -841,6 +841,41 @@ export function computeJoystickVector(dx, dy, maxRadius = 26, deadZone = 3) {
   };
 }
 
+export const ROOM_CODE_LENGTH = 5;
+
+/**
+ * Validate and normalize a 5-digit collaboration room code.
+ */
+export function normalizeRoomCode(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    return { ok: false, error: 'Enter a 5-digit room code.' };
+  }
+  const cleaned = String(raw).replace(/\s+/g, '');
+  if (!/^\d{5}$/.test(cleaned)) {
+    return { ok: false, error: 'Room code must be exactly 5 digits.' };
+  }
+  return { ok: true, code: cleaned };
+}
+
+/**
+ * Generate a unique 5-digit room code (10000..99999) not present in existingCodes.
+ * @param {Iterable<string>} [existingCodes]
+ * @param {() => number} [randFn]
+ */
+export function generateRoomCode(existingCodes = [], randFn = Math.random) {
+  const taken = existingCodes instanceof Set ? existingCodes : new Set(existingCodes);
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const num = 10000 + Math.floor(randFn() * 90000);
+    const code = String(Math.min(99999, Math.max(10000, num)));
+    if (!taken.has(code)) return code;
+  }
+  for (let n = 10000; n <= 99999; n++) {
+    const code = String(n);
+    if (!taken.has(code)) return code;
+  }
+  return '10000';
+}
+
 /**
  * Serialize full board state for initial client sync / reconnect sync.
  */

@@ -24,6 +24,8 @@ import {
   USERNAME_TTL_MS,
   serializeSavedUser,
   parseSavedUser,
+  normalizeRoomCode,
+  generateRoomCode,
   validateSymbolPayload,
   addSymbol,
   updateSymbol,
@@ -386,5 +388,24 @@ test('symbol rotation snaps to 90-degree increments and participates in shared u
 
   redoAction(board);
   assert.equal(board.symbols[0].rotation, 90);
+});
+
+test('room code helpers validate 5 digits and avoid collisions', () => {
+  assert.deepEqual(normalizeRoomCode('48291'), { ok: true, code: '48291' });
+  assert.deepEqual(normalizeRoomCode(' 48 291 '), { ok: true, code: '48291' });
+  assert.equal(normalizeRoomCode('1234').ok, false);
+  assert.equal(normalizeRoomCode('123456').ok, false);
+  assert.equal(normalizeRoomCode('abcde').ok, false);
+  assert.equal(normalizeRoomCode('').ok, false);
+
+  const taken = new Set(['10000']);
+  let calls = 0;
+  const code = generateRoomCode(taken, () => {
+    calls += 1;
+    return calls === 1 ? 0 : 0.5;
+  });
+  assert.equal(code, '55000');
+  assert.equal(taken.has(code), false);
+  assert.match(code, /^\d{5}$/);
 });
 

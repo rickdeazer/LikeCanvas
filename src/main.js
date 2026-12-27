@@ -32,6 +32,7 @@ import {
   formatScreenshotFilename,
   serializeSavedUser,
   parseSavedUser,
+  normalizeRoomCode,
 } from '../shared/boardLogic.js';
 import {
   beautifyStrokePoints,
@@ -381,6 +382,7 @@ const lineMenuDelete = document.getElementById('line-menu-delete');
 const boardState = createBoardState();
 let selfId = null;
 let selfName = '';
+let currentRoomCode = null;
 let joined = false;
 let onlineCount = 0;
 let canUndo = false;
@@ -632,7 +634,13 @@ function updateLocalCursorVisual() {
   localCursorEl.style.backgroundColor = 'rgba(255, 255, 255, 0.45)';
   localCursorEl.style.border = '1.8px solid #0F172A';
   localCursorEl.style.boxShadow = '0 0 0 2px rgba(255,255,255,0.94), 0 2px 6px rgba(15,23,42,0.22)';
-  localCursorEl.innerHTML = `<span style="position:relative;display:block;width:${dotPx}px;height:${dotPx}px;border-radius:9999px;background:${activeColor};opacity:${dotOpacity};box-shadow:0 0 0 1px rgba(255,255,255,0.85);"></span><span style="position:absolute;top:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;bottom:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;left:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;right:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span>`;
+  const dotColor =
+    typeof resolveCanvasBgColor === 'function' &&
+    hexLuminance(resolveCanvasBgColor()) < 0.45 &&
+    hexLuminance(activeColor) < 0.16
+      ? '#F8FAFC'
+      : activeColor;
+  localCursorEl.innerHTML = `<span style="position:relative;display:block;width:${dotPx}px;height:${dotPx}px;border-radius:9999px;background:${dotColor};opacity:${dotOpacity};box-shadow:0 0 0 1px rgba(255,255,255,0.85);"></span><span style="position:absolute;top:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;bottom:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;left:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;right:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span>`;
 }
 
 function updateToolbarState() {
@@ -732,6 +740,7 @@ function handleServerMessage(msg) {
     case 'board:init': {
       selfId = msg.selfId;
       selfName = msg.selfName;
+      if (msg.roomCode) currentRoomCode = msg.roomCode;
       onlineCount = Array.isArray(msg.users) ? msg.users.length : 1;
 
       const s = msg.state;
@@ -1050,7 +1059,7 @@ function connectWebSocket() {
     reconnectAttempts = 0;
     reconnectBanner.hidden = true;
     if (joined && selfName) {
-      sendWs({ type: 'user:join', name: selfName });
+      sendWs({ type: 'user:join', name: selfName, roomCode: currentRoomCode || '10000' });
     }
   });
 
@@ -1163,6 +1172,16 @@ function onPointerDown(e) {
   }
 
   e.preventDefault();
+  cancelAutoZoom();
+
+  // Escape symbol focus cleanly on tap without drawing a dot or selecting anything underneath
+  if (symbolOverlay.getSelectedId()) {
+    symbolOverlay.select(null);
+    clearHoverState();
+    updateCanvasCursor();
+    return;
+  }
+
   try {
     canvasEl.setPointerCapture(e.pointerId);
   } catch {
@@ -2474,6 +2493,88 @@ btnScreenshot.addEventListener('click', () => {
   }, 1500);
 });
 
+// Slow mobile startup auto-zoom: opens in normal mode (100%), then gently zooms to top-left
+// so placed symbols match the exact visual scale seen in the mobile symbols strip.
+let autoZoomDelayTimer = 0;
+let autoZoomRaf = 0;
+let mobileAutoZoomDone = false;
+
+function cancelAutoZoom() {
+  if (autoZoomDelayTimer) {
+    clearTimeout(autoZoomDelayTimer);
+    autoZoomDelayTimer = 0;
+  }
+  if (autoZoomRaf) {
+    cancelAnimationFrame(autoZoomRaf);
+    autoZoomRaf = 0;
+  }
+}
+
+function computeMobileSymbolMatchZoom() {
+  const resistorSvg = symbolsPanelEl
+    ? symbolsPanelEl.querySelector('[data-symbol-id="resistor"] svg')
+    : null;
+  const previewW =
+    resistorSvg && resistorSvg.getBoundingClientRect().width > 20
+      ? resistorSvg.getBoundingClientRect().width
+      : 54;
+  const previewScale = previewW / 120; // resistor defaultW is 120 logical px
+  const desiredCanvasW = CANVAS_WIDTH * previewScale;
+  return clampZoom(desiredCanvasW / Math.max(1, baseCanvasW));
+}
+
+function scheduleMobileAutoZoom() {
+  if (mobileAutoZoomDone) return;
+  if (window.innerWidth >= 640 || window.innerHeight <= 540) return;
+  mobileAutoZoomDone = true;
+
+  autoZoomDelayTimer = setTimeout(() => {
+    autoZoomDelayTimer = 0;
+    if (window.innerWidth >= 640 || window.innerHeight <= 540) return;
+    if (currentZoom > MIN_ZOOM + 0.01) return;
+
+    measureBaseCanvasSize();
+    const targetZoom = computeMobileSymbolMatchZoom();
+    if (targetZoom <= MIN_ZOOM + 0.05) return;
+
+    const stagePad = document.getElementById('canvas-stage-pad');
+    const durationMs = 1800;
+    const startTs = performance.now();
+
+    function step(now) {
+      const t = Math.min(1, (now - startTs) / durationMs);
+      // Smooth easeInOutCubic so the user clearly watches the zoom move into top-left
+      const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      const z = MIN_ZOOM + (targetZoom - MIN_ZOOM) * ease;
+      applyCanvasZoom(z, false);
+
+      const padLeft = stagePad ? parseFloat(getComputedStyle(stagePad).paddingLeft) || 0 : 0;
+      const padTop = stagePad ? parseFloat(getComputedStyle(stagePad).paddingTop) || 0 : 0;
+      const targetScrollL = Math.max(0, padLeft - 10);
+      const targetScrollT = Math.max(0, padTop - 10);
+      canvasViewport.scrollLeft = targetScrollL * ease;
+      canvasViewport.scrollTop = targetScrollT * ease;
+      syncCanvasRuler();
+
+      if (t < 1) {
+        autoZoomRaf = requestAnimationFrame(step);
+      } else {
+        autoZoomRaf = 0;
+      }
+    }
+
+    autoZoomRaf = requestAnimationFrame(step);
+  }, 350);
+}
+
+// Cancel auto-zoom immediately on any manual zoom or pan interaction
+if (btnZoom) btnZoom.addEventListener('pointerdown', cancelAutoZoom, { passive: true });
+if (panJoystick) panJoystick.addEventListener('pointerdown', cancelAutoZoom, { passive: true });
+if (canvasViewport) canvasViewport.addEventListener('touchstart', (e) => {
+  if (e.touches.length >= 2) cancelAutoZoom();
+}, { passive: true });
+if (symbolsPanelEl) symbolsPanelEl.addEventListener('pointerdown', cancelAutoZoom, { passive: true });
+
 const handleLayoutResize = () => {
   measureBaseCanvasSize();
   applyCanvasZoom(currentZoom, false);
@@ -2525,12 +2626,17 @@ function saveRememberedName(name) {
   }
 }
 
-// Handle name join flow (remembers username for 24 hours; supports ?autostart=1)
+// Handle name + room code join flow (supports ?room=12345 and ?autostart=1)
 const params = new URLSearchParams(window.location.search);
+const urlRoomParam = params.get('room');
+const parsedUrlRoom = urlRoomParam ? normalizeRoomCode(urlRoomParam) : { ok: false, code: null };
+const initialRoomCode = parsedUrlRoom.ok ? parsedUrlRoom.code : null;
 let joinModal = null;
 
-function completeJoin(name, persist = true) {
+function completeJoin(name, roomCode, persist = true) {
+  const safeCode = normalizeRoomCode(roomCode).ok ? normalizeRoomCode(roomCode).code : '10000';
   selfName = name;
+  currentRoomCode = safeCode;
   joined = true;
   if (persist) {
     saveRememberedName(name);
@@ -2539,17 +2645,27 @@ function completeJoin(name, persist = true) {
     joinModal.close();
     joinModal = null;
   }
-  if (!sendWs({ type: 'user:join', name })) {
+  if (window.history && typeof window.history.replaceState === 'function') {
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('room', safeCode);
+    window.history.replaceState({}, '', `${nextUrl.pathname}${nextUrl.search}`);
+  }
+  if (!sendWs({ type: 'user:join', name, roomCode: safeCode })) {
     reconnectBanner.hidden = false;
   }
   updateBodyState();
+  scheduleMobileAutoZoom();
 }
 
-const rememberedName = params.get('autostart') === '1' ? 'Guest' : loadRememberedName();
-if (rememberedName) {
-  completeJoin(rememberedName, params.get('autostart') !== '1');
+const rememberedName = loadRememberedName();
+if (params.get('autostart') === '1') {
+  completeJoin(params.get('name') || 'Guest', initialRoomCode || '10000', false);
 } else {
-  joinModal = createJoinModal(appRoot, (name) => {
-    completeJoin(name, true);
+  joinModal = createJoinModal(appRoot, {
+    initialName: rememberedName || '',
+    initialRoomCode,
+    onJoin(name, roomCode) {
+      completeJoin(name, roomCode, true);
+    },
   });
 }
