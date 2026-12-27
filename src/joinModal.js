@@ -50,11 +50,13 @@ export function createJoinModal(parent, { initialName = '', initialRoomCode = nu
     overlay.innerHTML = `
       <div class="w-full max-w-[400px] bg-white border border-slate-200 rounded-2xl shadow-xl shadow-slate-900/10 p-6 sm:p-7">
         <h1 id="join-title" class="text-2xl font-bold tracking-tight text-slate-900">
-          LikeCanvas
+          ${isLocked
+            ? `Joining canvas <span class="tabular-nums text-sky-700">${lockedRoomCode}</span>`
+            : 'LikeCanvas'}
         </h1>
         <p class="mt-1.5 text-sm text-slate-600">
           ${isLocked
-            ? 'Enter your name to join this live collaboration room.'
+            ? 'Enter your name to proceed.'
             : 'Enter your name, join with a 5-digit code, or create a new room link.'}
         </p>
 
@@ -75,29 +77,27 @@ export function createJoinModal(parent, { initialName = '', initialRoomCode = nu
             />
           </div>
 
-          <div>
-            <div class="flex items-center justify-between mb-1.5">
-              <label for="room-code-input" class="block text-sm font-medium text-slate-800">
-                Room code
-              </label>
-              ${isLocked ? `<span class="text-[11px] font-medium text-slate-400">From invite link</span>` : `<span class="text-[11px] font-medium text-slate-400">5 digits</span>`}
-            </div>
-            <input
-              id="room-code-input"
-              name="roomCode"
-              type="text"
-              inputmode="numeric"
-              maxlength="5"
-              autocomplete="off"
-              placeholder="e.g. 48291"
-              ${isLocked ? 'readonly disabled' : ''}
-              class="w-full h-11 px-3.5 rounded-xl border text-[16px] font-semibold tracking-[0.22em] tabular-nums transition-shadow ${
-                isLocked
-                  ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed select-none'
-                  : 'bg-white border-slate-300 text-slate-900 placeholder:text-slate-400 placeholder:tracking-normal placeholder:font-normal focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900'
-              }"
-            />
-          </div>
+          ${isLocked
+            ? ''
+            : `<div>
+                <div class="flex items-center justify-between mb-1.5">
+                  <label for="room-code-input" class="block text-sm font-medium text-slate-800">
+                    Room code
+                  </label>
+                  <span class="text-[11px] font-medium text-slate-400">5 digits</span>
+                </div>
+                <input
+                  id="room-code-input"
+                  name="roomCode"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="5"
+                  autocomplete="off"
+                  placeholder="e.g. 48291"
+                  class="w-full h-11 px-3.5 rounded-xl border text-[16px] font-semibold tracking-[0.22em] tabular-nums transition-shadow bg-white border-slate-300 text-slate-900 placeholder:text-slate-400 placeholder:tracking-normal placeholder:font-normal focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900"
+                />
+              </div>`
+          }
 
           <p id="join-error" class="text-xs font-medium text-red-600 min-h-[16px]" role="alert" hidden></p>
 
@@ -147,9 +147,6 @@ export function createJoinModal(parent, { initialName = '', initialRoomCode = nu
     const switchBtn = overlay.querySelector('#btn-switch-own');
 
     nameInput.value = pendingName;
-    if (isLocked) {
-      codeInput.value = lockedRoomCode;
-    }
 
     function showErr(msg, targetInput = null) {
       errorEl.textContent = msg;
@@ -168,7 +165,7 @@ export function createJoinModal(parent, { initialName = '', initialRoomCode = nu
       }
       nameInput.classList.remove('border-red-500');
       nameInput.classList.add('border-slate-300');
-      if (!isLocked) {
+      if (codeInput) {
         codeInput.classList.remove('border-red-500');
         codeInput.classList.add('border-slate-300');
       }
@@ -177,7 +174,7 @@ export function createJoinModal(parent, { initialName = '', initialRoomCode = nu
     requestAnimationFrame(() => {
       if (!nameInput.value.trim()) {
         nameInput.focus();
-      } else if (!isLocked) {
+      } else if (codeInput) {
         codeInput.focus();
       } else {
         overlay.querySelector('#btn-join').focus();

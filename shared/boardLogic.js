@@ -891,3 +891,86 @@ export function getSerializableState(state) {
     canClear: hasBoardContent(state),
   };
 }
+
+export const ARROW_TAP_STEP = 4;
+export const ARROW_FAST_TAP_STEP = 12;
+export const ARROW_GLIDE_SPEED = 75;
+export const ARROW_FAST_GLIDE_SPEED = 180;
+
+/**
+ * Map a keyboard Arrow key name to a unit direction vector, or null if not an Arrow key.
+ * @param {string} key
+ * @returns {{ dx: number, dy: number } | null}
+ */
+export function computeArrowDirection(key) {
+  switch (key) {
+    case 'ArrowUp':
+      return { dx: 0, dy: -1 };
+    case 'ArrowDown':
+      return { dx: 0, dy: 1 };
+    case 'ArrowLeft':
+      return { dx: -1, dy: 0 };
+    case 'ArrowRight':
+      return { dx: 1, dy: 0 };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Step a logical point in an Arrow key direction and clamp strictly inside the canvas.
+ * @param {{ x: number, y: number }} point
+ * @param {string} key
+ * @param {number} [stepSize]
+ */
+export function stepPointByArrow(point, key, stepSize = ARROW_TAP_STEP) {
+  const dir = computeArrowDirection(key);
+  if (!dir || !point) return null;
+  const step = typeof stepSize === 'number' && Number.isFinite(stepSize) ? stepSize : ARROW_TAP_STEP;
+  return clampPoint({
+    x: point.x + dir.dx * step,
+    y: point.y + dir.dy * step,
+  });
+}
+
+/**
+ * Shift all points of a stroke by (dx, dy) while keeping its bounding box inside canvas bounds.
+ * @param {Array<{ x: number, y: number }>} points
+ * @param {number} dx
+ * @param {number} dy
+ */
+export function shiftPointsByDelta(points, dx, dy) {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const safeDx = Math.max(-minX, Math.min(CANVAS_WIDTH - maxX, dx));
+  const safeDy = Math.max(-minY, Math.min(CANVAS_HEIGHT - maxY, dy));
+  return points.map((p) => ({
+    x: Math.round((p.x + safeDx) * 10) / 10,
+    y: Math.round((p.y + safeDy) * 10) / 10,
+  }));
+}
+
+/**
+ * Shift a symbol center by (dx, dy) while keeping the full symbol inside canvas bounds.
+ * @param {{ x: number, y: number, width: number, height: number }} sym
+ * @param {number} dx
+ * @param {number} dy
+ */
+export function nudgeSymbolPosition(sym, dx, dy) {
+  if (!sym) return null;
+  const halfW = (sym.width || 0) / 2;
+  const halfH = (sym.height || 0) / 2;
+  const x = Math.round(Math.max(halfW, Math.min(CANVAS_WIDTH - halfW, sym.x + dx)) * 10) / 10;
+  const y = Math.round(Math.max(halfH, Math.min(CANVAS_HEIGHT - halfH, sym.y + dy)) * 10) / 10;
+  return { x, y };
+}
+

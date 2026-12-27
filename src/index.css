@@ -884,6 +884,11 @@ html[data-app-theme="color"] .symbols-toggle-btn {
   color: var(--app-text, #0f172a);
 }
 
+body[data-draw-lock="true"] #symbol-box,
+body[data-draw-lock="true"] #symbol-box * {
+  pointer-events: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .drawing-popup,
   .popover-panel,

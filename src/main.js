@@ -33,6 +33,14 @@ import {
   serializeSavedUser,
   parseSavedUser,
   normalizeRoomCode,
+  ARROW_TAP_STEP,
+  ARROW_FAST_TAP_STEP,
+  ARROW_GLIDE_SPEED,
+  ARROW_FAST_GLIDE_SPEED,
+  computeArrowDirection,
+  stepPointByArrow,
+  shiftPointsByDelta,
+  nudgeSymbolPosition,
 } from '../shared/boardLogic.js';
 import {
   beautifyStrokePoints,
@@ -417,6 +425,24 @@ let cursorOverCanvas = false;
 let cursorLogicalPt = null;
 let lastPointerType = 'mouse';
 
+// D draw-override lock, S cursor-shift, & precision keyboard Arrow drawing / nudging / panning state
+const KBD_GLIDE_HOLD_DELAY_MS = 180;
+const ARROW_CURSOR_GLIDE_SPEED = 140;
+const ARROW_CURSOR_FAST_GLIDE_SPEED = 320;
+const ARROW_PAN_SPEED_PX_S = 520;
+const ARROW_PAN_FAST_SPEED_PX_S = 980;
+let isDKeyHeld = false;
+let isSKeyHeld = false;
+let usedKeyboardDraw = false;
+const heldArrowKeys = new Set();
+let kbdGlideMode = null; // 'draw' | 'cursor' | 'symbol' | 'stroke' | 'pan' | null
+let kbdGlideRaf = 0;
+let kbdGlideStartTs = 0;
+let kbdGlideLastTs = 0;
+let kbdShiftHeld = false;
+let kbdDrawPosFloat = null; // { x, y } sub-pixel accumulator for smooth slow straight glide
+let kbdMoveSession = null; // { kind: 'symbol' | 'stroke', id, before, current, moved, fx, fy }
+
 // WebSocket state
 let ws = null;
 let reconnectTimer = 0;
@@ -517,7 +543,7 @@ function updateStrokeHover(pt) {
   if (movingStroke || draggingVertex) {
     return false;
   }
-  if (activeTool !== 'pen' || lastPointerType !== 'mouse' || !joined || activeLocalStrokeId) {
+  if (isDKeyHeld || isSKeyHeld || activeTool !== 'pen' || lastPointerType !== 'mouse' || !joined || activeLocalStrokeId) {
     clearHoverState();
     return false;
   }
@@ -554,7 +580,9 @@ function updateStrokeHover(pt) {
 }
 
 function updateCanvasCursor() {
-  if (movingStroke || draggingVertex) {
+  if ((isDKeyHeld || isSKeyHeld) && joined) {
+    canvasEl.style.cursor = cursorOverCanvas || activePointerId === 'kbd' ? 'none' : 'crosshair';
+  } else if (movingStroke || draggingVertex) {
     canvasEl.style.cursor = 'grabbing';
   } else if (
     activeTool === 'pen' &&
@@ -585,11 +613,14 @@ function updateCanvasCursor() {
 function updateLocalCursorVisual() {
   if (!localCursorEl) return;
   const usingNativeSelectCursor =
-    Boolean(movingStroke || draggingVertex) ||
-    (activeTool === 'pen' && Boolean(hoveredStrokeId || hoveredHandleIndex >= 0));
+    !isDKeyHeld &&
+    !isSKeyHeld &&
+    (Boolean(movingStroke || draggingVertex) ||
+      (activeTool === 'pen' && Boolean(hoveredStrokeId || hoveredHandleIndex >= 0)));
+  const showForKeyboard = (isDKeyHeld || isSKeyHeld || activePointerId === 'kbd') && Boolean(cursorLogicalPt);
   if (
-    !cursorOverCanvas ||
-    lastPointerType !== 'mouse' ||
+    (!cursorOverCanvas && !showForKeyboard) ||
+    (lastPointerType !== 'mouse' && !showForKeyboard) ||
     !joined ||
     !cursorLogicalPt ||
     usingNativeSelectCursor
@@ -631,8 +662,13 @@ function updateLocalCursorVisual() {
   const dotOpacity = preset.opacity ?? 1;
   localCursorEl.style.width = `${ringPx}px`;
   localCursorEl.style.height = `${ringPx}px`;
-  localCursorEl.style.backgroundColor = 'rgba(255, 255, 255, 0.45)';
-  localCursorEl.style.border = '1.8px solid #0F172A';
+  const ringStroke = isDKeyHeld ? '#0284C7' : isSKeyHeld ? '#059669' : '#0F172A';
+  localCursorEl.style.backgroundColor = isDKeyHeld
+    ? 'rgba(2, 132, 199, 0.12)'
+    : isSKeyHeld
+      ? 'rgba(5, 150, 105, 0.12)'
+      : 'rgba(255, 255, 255, 0.45)';
+  localCursorEl.style.border = `1.8px solid ${ringStroke}`;
   localCursorEl.style.boxShadow = '0 0 0 2px rgba(255,255,255,0.94), 0 2px 6px rgba(15,23,42,0.22)';
   const dotColor =
     typeof resolveCanvasBgColor === 'function' &&
@@ -640,7 +676,7 @@ function updateLocalCursorVisual() {
     hexLuminance(activeColor) < 0.16
       ? '#F8FAFC'
       : activeColor;
-  localCursorEl.innerHTML = `<span style="position:relative;display:block;width:${dotPx}px;height:${dotPx}px;border-radius:9999px;background:${dotColor};opacity:${dotOpacity};box-shadow:0 0 0 1px rgba(255,255,255,0.85);"></span><span style="position:absolute;top:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;bottom:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;left:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span><span style="position:absolute;right:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:#0F172A;border-radius:1px;"></span>`;
+  localCursorEl.innerHTML = `<span style="position:relative;display:block;width:${dotPx}px;height:${dotPx}px;border-radius:9999px;background:${dotColor};opacity:${dotOpacity};box-shadow:0 0 0 1px rgba(255,255,255,0.85);"></span><span style="position:absolute;top:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:${ringStroke};border-radius:1px;"></span><span style="position:absolute;bottom:-5px;left:50%;width:1.5px;height:6px;transform:translateX(-50%);background:${ringStroke};border-radius:1px;"></span><span style="position:absolute;left:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:${ringStroke};border-radius:1px;"></span><span style="position:absolute;right:-5px;top:50%;height:1.5px;width:6px;transform:translateY(-50%);background:${ringStroke};border-radius:1px;"></span>`;
 }
 
 function updateToolbarState() {
@@ -670,6 +706,9 @@ function updateBodyState() {
   document.body.dataset.selectedStroke = selectedStrokeId || '';
   document.body.dataset.hoveredStroke = hoveredStrokeId || '';
   document.body.dataset.draggingVertex = draggingVertex ? String(draggingVertex.vertex.index) : '';
+  document.body.dataset.drawLock = String(isDKeyHeld);
+  document.body.dataset.cursorShift = String(isSKeyHeld);
+  document.body.dataset.kbdDrawing = String(activePointerId === 'kbd' || usedKeyboardDraw);
 }
 
 let popupClearTimer = 0;
@@ -1174,8 +1213,8 @@ function onPointerDown(e) {
   e.preventDefault();
   cancelAutoZoom();
 
-  // Escape symbol focus cleanly on tap without drawing a dot or selecting anything underneath
-  if (symbolOverlay.getSelectedId()) {
+  // Escape symbol focus cleanly on tap without drawing a dot (unless holding D to force drawing over it)
+  if (symbolOverlay.getSelectedId() && !isDKeyHeld) {
     symbolOverlay.select(null);
     clearHoverState();
     updateCanvasCursor();
@@ -1188,16 +1227,18 @@ function onPointerDown(e) {
     // Safe fallback if pointer capture unavailable
   }
 
-  // If tapping a placed symbol with pen, wait briefly to see if it's a tap (select) or drag (draw)
-  const hitSym = activeTool === 'pen' ? hitTestSymbol(boardState.symbols, pt, 8) : null;
-  if (hitSym) {
-    setSelectedStroke(null);
-    pendingSymbolTap = { pointerId: e.pointerId, startPt: pt, symbolId: hitSym.id };
-    return;
-  }
+  // While holding D, skip symbol and line hit-testing so the user can draw right on top of them
+  if (!isDKeyHeld) {
+    // If tapping a placed symbol with pen, wait briefly to see if it's a tap (select) or drag (draw)
+    const hitSym = activeTool === 'pen' ? hitTestSymbol(boardState.symbols, pt, 8) : null;
+    if (hitSym) {
+      setSelectedStroke(null);
+      pendingSymbolTap = { pointerId: e.pointerId, startPt: pt, symbolId: hitSym.id };
+      return;
+    }
 
-  // With pen tool: handle selected vertex drag, selected line drag, or exact click-to-select/move on mouse
-  if (activeTool === 'pen') {
+    // With pen tool: handle selected vertex drag, selected line drag, or exact click-to-select/move on mouse
+    if (activeTool === 'pen') {
     const currentSelected = getStrokeById(selectedStrokeId);
     if (currentSelected) {
       const handle = hitTestStrokeHandle(currentSelected, pt, 13);
@@ -1305,7 +1346,9 @@ function onPointerDown(e) {
     }
   }
 
-  // Clicking/tapping empty canvas deselects any currently selected symbol or line
+  }
+
+  // Clicking/tapping empty canvas (or forcing draw with D held) deselects any currently selected symbol or line
   if (symbolOverlay.getSelectedId()) {
     symbolOverlay.select(null);
   }
@@ -1318,7 +1361,7 @@ function onPointerDown(e) {
   beginStrokeAt(e.pointerId, pt);
 
   // On touchscreens (no hover), holding still on a line selects & moves it; dragging right away draws over it.
-  if (activeTool === 'pen' && lastPointerType !== 'mouse') {
+  if (!isDKeyHeld && activeTool === 'pen' && lastPointerType !== 'mouse') {
     const hitLine = hitTestStroke(boardState.history, pt, 10);
     if (hitLine && Array.isArray(hitLine.points) && hitLine.points.length > 0) {
       const candidate = {
@@ -1600,7 +1643,14 @@ function finishLocalStroke(e) {
   }
 
   if (e.pointerId !== activePointerId || !activeLocalStrokeId) return;
+  if (kbdGlideMode === 'draw') {
+    stopKbdGlide();
+    heldArrowKeys.clear();
+  }
   const strokeId = activeLocalStrokeId;
+  const keepExactSharp = usedKeyboardDraw;
+  usedKeyboardDraw = false;
+  kbdDrawPosFloat = null;
 
   if (flushPointsRaf) {
     cancelAnimationFrame(flushPointsRaf);
@@ -1620,11 +1670,13 @@ function finishLocalStroke(e) {
     // Ignore
   }
 
-  // Smart auto-beautify on release for pen strokes (circles, straight lines, high-probability right angles)
+  // Smart auto-beautify on release for pen strokes (keep exact sharp corners for keyboard-drawn lines)
   const activeStroke = boardState.activeStrokes.get(strokeId);
   let overridePoints = null;
   let sharp = false;
-  if (activeStroke && activeStroke.tool === 'pen') {
+  if (keepExactSharp) {
+    sharp = true;
+  } else if (activeStroke && activeStroke.tool === 'pen') {
     const beautified = beautifyStrokePoints(activeStroke.points);
     if (beautified) {
       overridePoints = beautified.points;
@@ -1648,9 +1700,12 @@ function finishLocalStroke(e) {
 
   if (overridePoints) {
     sendWs({ type: 'stroke:end', id: strokeId, points: overridePoints, sharp });
+  } else if (sharp) {
+    sendWs({ type: 'stroke:end', id: strokeId, sharp: true });
   } else {
     sendWs({ type: 'stroke:end', id: strokeId });
   }
+  updateCanvasCursor();
   updateToolbarState();
   updateDrawingPopup();
   updateBodyState();
@@ -1807,21 +1862,376 @@ canvasEl.addEventListener('pointerleave', (e) => {
   }
 });
 
-// Keyboard shortcuts for Undo / Redo / Delete selected symbol / Escape deselect
+// Helpers for D draw-lock, precision keyboard Arrow drawing, and Arrow nudging of selected lines/symbols
+function getHeldArrowVector() {
+  let vx = 0;
+  let vy = 0;
+  for (const k of heldArrowKeys) {
+    const dir = computeArrowDirection(k);
+    if (dir) {
+      vx += dir.dx;
+      vy += dir.dy;
+    }
+  }
+  if (vx === 0 && vy === 0) return null;
+  const len = Math.hypot(vx, vy);
+  return { nx: vx / len, ny: vy / len };
+}
+
+function stopKbdGlide() {
+  if (kbdGlideRaf) {
+    cancelAnimationFrame(kbdGlideRaf);
+    kbdGlideRaf = 0;
+  }
+  kbdGlideMode = null;
+  kbdGlideStartTs = 0;
+  kbdGlideLastTs = 0;
+}
+
+function commitKbdMoveSession() {
+  if (!kbdMoveSession) return;
+  const session = kbdMoveSession;
+  kbdMoveSession = null;
+  if (!session.moved) return;
+
+  if (session.kind === 'symbol') {
+    const updated = updateSymbol(
+      boardState,
+      session.id,
+      { x: session.current.x, y: session.current.y },
+      true,
+      session.before
+    );
+    if (updated) {
+      renderer.setSymbols(boardState.symbols);
+      symbolOverlay.sync();
+      sendWs({
+        type: 'symbol:update',
+        id: session.id,
+        patch: { x: updated.x, y: updated.y },
+        before: session.before,
+        commit: true,
+      });
+      canUndo = boardState.history.length > 0;
+      canRedo = false;
+      updateToolbarState();
+      updateBodyState();
+    }
+  } else if (session.kind === 'stroke') {
+    moveStrokePoints(boardState, session.id, session.current, true, session.before);
+    renderer.invalidateCommitted();
+    sendWs({
+      type: 'stroke:move',
+      id: session.id,
+      points: session.current,
+      beforePoints: session.before,
+      commit: true,
+    });
+    canUndo = boardState.history.length > 0;
+    canRedo = false;
+    updateToolbarState();
+    updateBodyState();
+  }
+}
+
+function ensureKbdDrawStarted() {
+  if (activeLocalStrokeId) return true;
+  if (longPressTimer) clearLongPressTimer();
+  const startPt = cursorLogicalPt
+    ? { x: cursorLogicalPt.x, y: cursorLogicalPt.y }
+    : { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+  cursorLogicalPt = startPt;
+  cursorOverCanvas = true;
+  lastPointerType = 'mouse';
+  if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
+  if (selectedStrokeId) setSelectedStroke(null);
+  clearHoverState();
+  beginStrokeAt('kbd', startPt);
+  kbdDrawPosFloat = { x: startPt.x, y: startPt.y };
+  usedKeyboardDraw = true;
+  updateCanvasCursor();
+  updateBodyState();
+  return true;
+}
+
+function appendKeyboardDrawPoint(nextPt) {
+  if (!activeLocalStrokeId || !nextPt) return;
+  if (longPressTimer) {
+    clearLongPressTimer();
+    longPressCandidate = null;
+  }
+  cursorLogicalPt = nextPt;
+  usedKeyboardDraw = true;
+  const accepted = appendPoints(boardState, activeLocalStrokeId, [nextPt]);
+  if (accepted.length > 0) {
+    renderer.notifyActiveChanged();
+    pendingSendPoints.push(...accepted);
+    if (!flushPointsRaf) {
+      flushPointsRaf = requestAnimationFrame(flushPointBatch);
+    }
+  }
+  updateLocalCursorVisual();
+}
+
+function applyKeyboardMoveDelta(kind, id, dx, dy) {
+  if (kind === 'symbol') {
+    const sym = boardState.symbols.find((s) => s.id === id);
+    if (!sym) return false;
+    if (!kbdMoveSession || kbdMoveSession.kind !== 'symbol' || kbdMoveSession.id !== id) {
+      commitKbdMoveSession();
+      kbdMoveSession = {
+        kind: 'symbol',
+        id,
+        before: { ...sym },
+        current: { x: sym.x, y: sym.y },
+        fx: sym.x,
+        fy: sym.y,
+        moved: false,
+      };
+    }
+    kbdMoveSession.fx += dx;
+    kbdMoveSession.fy += dy;
+    const nudged = nudgeSymbolPosition(
+      { ...sym, x: kbdMoveSession.fx, y: kbdMoveSession.fy },
+      0,
+      0
+    );
+    if (!nudged) return false;
+    kbdMoveSession.fx = nudged.x;
+    kbdMoveSession.fy = nudged.y;
+    if (nudged.x === sym.x && nudged.y === sym.y) return false;
+    kbdMoveSession.current = nudged;
+    kbdMoveSession.moved = true;
+    updateSymbol(boardState, id, { x: nudged.x, y: nudged.y }, false);
+    renderer.setSymbols(boardState.symbols);
+    symbolOverlay.sync();
+    sendWs({ type: 'symbol:update', id, patch: { x: nudged.x, y: nudged.y }, commit: false });
+    return true;
+  }
+
+  if (kind === 'stroke') {
+    const stroke = getStrokeById(id);
+    if (!stroke || !Array.isArray(stroke.points) || stroke.points.length === 0) return false;
+    if (!kbdMoveSession || kbdMoveSession.kind !== 'stroke' || kbdMoveSession.id !== id) {
+      commitKbdMoveSession();
+      kbdMoveSession = {
+        kind: 'stroke',
+        id,
+        before: stroke.points.map((p) => ({ ...p })),
+        current: stroke.points.map((p) => ({ ...p })),
+        fx: 0,
+        fy: 0,
+        moved: false,
+      };
+    }
+    const nextPts = shiftPointsByDelta(kbdMoveSession.before, kbdMoveSession.fx + dx, kbdMoveSession.fy + dy);
+    if (nextPts.length === 0) return false;
+    const appliedDx = nextPts[0].x - kbdMoveSession.before[0].x;
+    const appliedDy = nextPts[0].y - kbdMoveSession.before[0].y;
+    kbdMoveSession.fx = appliedDx;
+    kbdMoveSession.fy = appliedDy;
+    const changed = nextPts.some(
+      (p, idx) => p.x !== stroke.points[idx].x || p.y !== stroke.points[idx].y
+    );
+    if (!changed) return false;
+    kbdMoveSession.current = nextPts;
+    kbdMoveSession.moved = true;
+    moveStrokePoints(boardState, id, nextPts, false);
+    renderer.invalidateCommitted();
+    if (!moveSendRaf) {
+      moveSendRaf = requestAnimationFrame(() => {
+        moveSendRaf = 0;
+        if (kbdMoveSession && kbdMoveSession.kind === 'stroke') {
+          sendWs({
+            type: 'stroke:move',
+            id: kbdMoveSession.id,
+            points: kbdMoveSession.current,
+            commit: false,
+          });
+        }
+      });
+    }
+    return true;
+  }
+  return false;
+}
+
+function stepKbdGlide(ts) {
+  if (!kbdGlideMode || heldArrowKeys.size === 0 || !joined) {
+    stopKbdGlide();
+    return;
+  }
+  if (!kbdGlideStartTs) {
+    kbdGlideStartTs = ts;
+    kbdGlideLastTs = ts;
+  }
+  const elapsed = ts - kbdGlideStartTs;
+  const dt = Math.min(0.05, Math.max(0, (ts - kbdGlideLastTs) / 1000));
+  kbdGlideLastTs = ts;
+
+  const isPanMode = kbdGlideMode === 'pan';
+  if ((isPanMode || elapsed >= KBD_GLIDE_HOLD_DELAY_MS) && dt > 0) {
+    const vec = getHeldArrowVector();
+    if (vec) {
+      if (isPanMode) {
+        if (currentZoom <= MIN_ZOOM) {
+          stopKbdGlide();
+          return;
+        }
+        const panSpeed = kbdShiftHeld ? ARROW_PAN_FAST_SPEED_PX_S : ARROW_PAN_SPEED_PX_S;
+        canvasViewport.scrollLeft += vec.nx * panSpeed * dt;
+        canvasViewport.scrollTop += vec.ny * panSpeed * dt;
+      } else if (kbdGlideMode === 'cursor') {
+        const curSpeed = kbdShiftHeld ? ARROW_CURSOR_FAST_GLIDE_SPEED : ARROW_CURSOR_GLIDE_SPEED;
+        if (!kbdDrawPosFloat) {
+          kbdDrawPosFloat = cursorLogicalPt
+            ? { x: cursorLogicalPt.x, y: cursorLogicalPt.y }
+            : { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+        }
+        const rawX = Math.max(0, Math.min(CANVAS_WIDTH, kbdDrawPosFloat.x + vec.nx * curSpeed * dt));
+        const rawY = Math.max(0, Math.min(CANVAS_HEIGHT, kbdDrawPosFloat.y + vec.ny * curSpeed * dt));
+        kbdDrawPosFloat = { x: rawX, y: rawY };
+        cursorLogicalPt = {
+          x: Math.round(rawX * 10) / 10,
+          y: Math.round(rawY * 10) / 10,
+        };
+        cursorOverCanvas = true;
+        lastPointerType = 'mouse';
+        updateLocalCursorVisual();
+      } else {
+        const speed = kbdShiftHeld ? ARROW_FAST_GLIDE_SPEED : ARROW_GLIDE_SPEED;
+        const dx = vec.nx * speed * dt;
+        const dy = vec.ny * speed * dt;
+        if (kbdGlideMode === 'draw' && activeLocalStrokeId) {
+          if (!kbdDrawPosFloat) {
+            kbdDrawPosFloat = cursorLogicalPt
+              ? { x: cursorLogicalPt.x, y: cursorLogicalPt.y }
+              : { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+          }
+          const rawX = Math.max(0, Math.min(CANVAS_WIDTH, kbdDrawPosFloat.x + dx));
+          const rawY = Math.max(0, Math.min(CANVAS_HEIGHT, kbdDrawPosFloat.y + dy));
+          kbdDrawPosFloat = { x: rawX, y: rawY };
+          const rounded = {
+            x: Math.round(rawX * 10) / 10,
+            y: Math.round(rawY * 10) / 10,
+          };
+          if (!cursorLogicalPt || rounded.x !== cursorLogicalPt.x || rounded.y !== cursorLogicalPt.y) {
+            appendKeyboardDrawPoint(rounded);
+          }
+        } else if (kbdGlideMode === 'symbol') {
+          const symId = symbolOverlay.getSelectedId();
+          if (symId) applyKeyboardMoveDelta('symbol', symId, dx, dy);
+        } else if (kbdGlideMode === 'stroke') {
+          if (selectedStrokeId) applyKeyboardMoveDelta('stroke', selectedStrokeId, dx, dy);
+        }
+      }
+    }
+  }
+  kbdGlideRaf = requestAnimationFrame(stepKbdGlide);
+}
+
+function startKbdGlide(mode) {
+  if (kbdGlideMode !== mode) {
+    stopKbdGlide();
+    kbdGlideMode = mode;
+    kbdGlideStartTs = 0;
+    kbdGlideLastTs = 0;
+  }
+  if (!kbdGlideRaf) {
+    kbdGlideRaf = requestAnimationFrame(stepKbdGlide);
+  }
+}
+
+function finishActiveKeyboardStroke() {
+  if (activePointerId === 'kbd' && activeLocalStrokeId) {
+    finishLocalStroke({ pointerId: 'kbd' });
+  }
+}
+
+function releaseDrawLock() {
+  if (!isDKeyHeld && activePointerId !== 'kbd') return;
+  isDKeyHeld = false;
+  if (kbdGlideMode === 'draw' && activePointerId === 'kbd') {
+    heldArrowKeys.clear();
+    stopKbdGlide();
+  }
+  finishActiveKeyboardStroke();
+  updateCanvasCursor();
+  updateBodyState();
+}
+
+function releaseCursorShift() {
+  if (!isSKeyHeld) return;
+  isSKeyHeld = false;
+  if (kbdGlideMode === 'cursor') {
+    heldArrowKeys.clear();
+    stopKbdGlide();
+    kbdDrawPosFloat = null;
+  }
+  updateCanvasCursor();
+  updateBodyState();
+}
+
+function resetKeyboardInteractionState() {
+  heldArrowKeys.clear();
+  stopKbdGlide();
+  kbdDrawPosFloat = null;
+  commitKbdMoveSession();
+  releaseCursorShift();
+  releaseDrawLock();
+}
+
+// Keyboard shortcuts: Undo / Redo / Delete / Escape / D draw-lock / S cursor-shift / Arrow pan, draw & nudge
 window.addEventListener('keydown', (e) => {
   if (!joined) return;
   const targetTag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
   const isTyping = targetTag === 'input' || targetTag === 'textarea';
+  const isMod = e.ctrlKey || e.metaKey;
+  kbdShiftHeld = Boolean(e.shiftKey);
 
-  if (e.key === 'Escape' && (symbolOverlay.getSelectedId() || selectedStrokeId || contextMenuStrokeId)) {
+  if (e.key === 'Escape' && (symbolOverlay.getSelectedId() || selectedStrokeId || contextMenuStrokeId || isDKeyHeld || isSKeyHeld)) {
     closeLineContextMenu();
+    resetKeyboardInteractionState();
     if (symbolOverlay.getSelectedId()) symbolOverlay.select(null);
     if (selectedStrokeId) setSelectedStroke(null);
     return;
   }
 
+  // Hold 'D' to force drawing mode: disables line/shape selection & enables D + Arrow precision drawing
+  if (!isTyping && !isMod && !e.altKey && (e.key === 'd' || e.key === 'D')) {
+    if (!isDKeyHeld) {
+      e.preventDefault();
+      commitKbdMoveSession();
+      isDKeyHeld = true;
+      clearHoverState();
+      updateCanvasCursor();
+      updateBodyState();
+    }
+    return;
+  }
+
+  // Hold 'S' + Arrow keys to shift the cursor position on the screen without drawing
+  if (!isTyping && !isMod && !e.altKey && (e.key === 's' || e.key === 'S')) {
+    if (!isSKeyHeld) {
+      e.preventDefault();
+      commitKbdMoveSession();
+      isSKeyHeld = true;
+      if (!cursorLogicalPt) {
+        cursorLogicalPt = { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+      }
+      cursorOverCanvas = true;
+      lastPointerType = 'mouse';
+      clearHoverState();
+      updateCanvasCursor();
+      updateBodyState();
+    }
+    return;
+  }
+
   if (!isTyping && (e.key === 'Delete' || e.key === 'Backspace') && symbolOverlay.getSelectedId()) {
     e.preventDefault();
+    stopKbdGlide();
+    kbdMoveSession = null;
     const id = symbolOverlay.getSelectedId();
     symbolOverlay.select(null);
     deleteSymbol(boardState, id, true);
@@ -1831,32 +2241,96 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // PC keyboard arrow keys pan the zoomed-in canvas smoothly without triggering drawing
-  if (!isTyping && e.target !== btnZoom && !e.ctrlKey && !e.metaKey && !e.altKey && currentZoom > MIN_ZOOM) {
-    const step = e.shiftKey ? 120 : 60;
-    if (e.key === 'ArrowUp') {
+  // Arrow keys: (1) draw straight when mouse-down or D held, (2) move selected symbol/line freely, (3) pan when zoomed
+  const arrowDir = computeArrowDirection(e.key);
+  if (arrowDir && !isTyping && !isMod && !e.altKey) {
+    // 1. Precision keyboard drawing: active mouse-down stroke OR D key held
+    if (activeLocalStrokeId !== null || isDKeyHeld) {
       e.preventDefault();
-      canvasViewport.scrollTop -= step;
+      if (!activeLocalStrokeId) {
+        ensureKbdDrawStarted();
+      } else if (!kbdDrawPosFloat) {
+        const curStroke = boardState.activeStrokes.get(activeLocalStrokeId);
+        const lastPt =
+          curStroke && curStroke.points.length > 0
+            ? curStroke.points[curStroke.points.length - 1]
+            : cursorLogicalPt || { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+        kbdDrawPosFloat = { x: lastPt.x, y: lastPt.y };
+        cursorLogicalPt = { x: lastPt.x, y: lastPt.y };
+      }
+
+      if (!e.repeat) {
+        const stepSize = e.shiftKey ? ARROW_FAST_TAP_STEP : ARROW_TAP_STEP;
+        const nextPt = stepPointByArrow(kbdDrawPosFloat || cursorLogicalPt, e.key, stepSize);
+        if (nextPt) {
+          kbdDrawPosFloat = { x: nextPt.x, y: nextPt.y };
+          appendKeyboardDrawPoint(nextPt);
+        }
+      }
+      heldArrowKeys.add(e.key);
+      startKbdGlide('draw');
       return;
     }
-    if (e.key === 'ArrowDown') {
+
+    // 1b. Shift cursor freely on screen without drawing while 'S' is held
+    if (isSKeyHeld) {
       e.preventDefault();
-      canvasViewport.scrollTop += step;
+      if (!cursorLogicalPt) {
+        cursorLogicalPt = { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+      }
+      if (!kbdDrawPosFloat) {
+        kbdDrawPosFloat = { x: cursorLogicalPt.x, y: cursorLogicalPt.y };
+      }
+      if (!e.repeat) {
+        const stepSize = e.shiftKey ? ARROW_FAST_TAP_STEP : ARROW_TAP_STEP;
+        const nextPt = stepPointByArrow(kbdDrawPosFloat, e.key, stepSize);
+        if (nextPt) {
+          kbdDrawPosFloat = { x: nextPt.x, y: nextPt.y };
+          cursorLogicalPt = nextPt;
+        }
+      }
+      cursorOverCanvas = true;
+      lastPointerType = 'mouse';
+      updateLocalCursorVisual();
+      heldArrowKeys.add(e.key);
+      startKbdGlide('cursor');
       return;
     }
-    if (e.key === 'ArrowLeft') {
+
+    // 2. Move selected electrical symbol freely with Arrow keys
+    const selSymId = symbolOverlay.getSelectedId();
+    if (selSymId) {
       e.preventDefault();
-      canvasViewport.scrollLeft -= step;
+      if (!e.repeat) {
+        const stepSize = e.shiftKey ? ARROW_FAST_TAP_STEP : ARROW_TAP_STEP;
+        applyKeyboardMoveDelta('symbol', selSymId, arrowDir.dx * stepSize, arrowDir.dy * stepSize);
+      }
+      heldArrowKeys.add(e.key);
+      startKbdGlide('symbol');
       return;
     }
-    if (e.key === 'ArrowRight') {
+
+    // 3. Move selected drawn line/stroke freely with Arrow keys
+    if (selectedStrokeId) {
       e.preventDefault();
-      canvasViewport.scrollLeft += step;
+      if (!e.repeat) {
+        const stepSize = e.shiftKey ? ARROW_FAST_TAP_STEP : ARROW_TAP_STEP;
+        applyKeyboardMoveDelta('stroke', selectedStrokeId, arrowDir.dx * stepSize, arrowDir.dy * stepSize);
+      }
+      heldArrowKeys.add(e.key);
+      startKbdGlide('stroke');
+      return;
+    }
+
+    // 4. Default when nothing is selected: move the canvas smoothly just like the joystick
+    if (e.target !== btnZoom && currentZoom > MIN_ZOOM) {
+      e.preventDefault();
+      heldArrowKeys.add(e.key);
+      startKbdGlide('pan');
       return;
     }
   }
 
-  const isMod = e.ctrlKey || e.metaKey;
   if (!isMod) return;
   const key = e.key.toLowerCase();
   if (key === 'z' && !e.shiftKey) {
@@ -1866,6 +2340,33 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (canRedo) sendWs({ type: 'board:redo' });
   }
+});
+
+window.addEventListener('keyup', (e) => {
+  kbdShiftHeld = Boolean(e.shiftKey);
+  if (e.key === 'd' || e.key === 'D') {
+    releaseDrawLock();
+    return;
+  }
+  if (e.key === 's' || e.key === 'S') {
+    releaseCursorShift();
+    return;
+  }
+  if (heldArrowKeys.has(e.key)) {
+    heldArrowKeys.delete(e.key);
+    if (heldArrowKeys.size === 0) {
+      const prevMode = kbdGlideMode;
+      stopKbdGlide();
+      if (prevMode === 'symbol' || prevMode === 'stroke') {
+        commitKbdMoveSession();
+      }
+    }
+  }
+});
+
+window.addEventListener('blur', resetKeyboardInteractionState);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) resetKeyboardInteractionState();
 });
 
 window.addEventListener('beforeunload', () => {

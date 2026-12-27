@@ -33,6 +33,11 @@ import {
   hitTestSymbol,
   clearBoard,
   hasBoardContent,
+  ARROW_TAP_STEP,
+  computeArrowDirection,
+  stepPointByArrow,
+  shiftPointsByDelta,
+  nudgeSymbolPosition,
 } from './boardLogic.js';
 import { SYMBOL_MAP, getSymbolPrimitives, getSymbolMarkerGeometry, normalizeSymbolRotation } from './symbolsDef.js';
 
@@ -408,4 +413,35 @@ test('room code helpers validate 5 digits and avoid collisions', () => {
   assert.equal(taken.has(code), false);
   assert.match(code, /^\d{5}$/);
 });
+
+test('keyboard arrow helpers step precisely and clamp strokes and symbols inside bounds', () => {
+  assert.deepEqual(computeArrowDirection('ArrowRight'), { dx: 1, dy: 0 });
+  assert.deepEqual(computeArrowDirection('ArrowUp'), { dx: 0, dy: -1 });
+  assert.equal(computeArrowDirection('Enter'), null);
+
+  assert.deepEqual(stepPointByArrow({ x: 100, y: 100 }, 'ArrowRight'), { x: 100 + ARROW_TAP_STEP, y: 100 });
+  assert.deepEqual(stepPointByArrow({ x: 2, y: 2 }, 'ArrowLeft', 10), { x: 0, y: 2 });
+  assert.deepEqual(stepPointByArrow({ x: CANVAS_WIDTH - 1, y: 10 }, 'ArrowRight', 10), { x: CANVAS_WIDTH, y: 10 });
+
+  const line = [
+    { x: 10, y: 20 },
+    { x: 50, y: 20 },
+  ];
+  assert.deepEqual(shiftPointsByDelta(line, -25, 5), [
+    { x: 0, y: 25 },
+    { x: 40, y: 25 },
+  ]);
+  assert.deepEqual(shiftPointsByDelta(line, CANVAS_WIDTH, CANVAS_HEIGHT), [
+    { x: CANVAS_WIDTH - 40, y: CANVAS_HEIGHT },
+    { x: CANVAS_WIDTH, y: CANVAS_HEIGHT },
+  ]);
+
+  const sym = { x: 60, y: 40, width: 100, height: 60 };
+  assert.deepEqual(nudgeSymbolPosition(sym, -30, -20), { x: 50, y: 30 });
+  assert.deepEqual(nudgeSymbolPosition(sym, 2000, 2000), {
+    x: CANVAS_WIDTH - 50,
+    y: CANVAS_HEIGHT - 30,
+  });
+});
+
 
